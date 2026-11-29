@@ -5,7 +5,7 @@
 //! |---|---|---|---|
 //! | HDR10 | PQ, BT.2020, 10 bit | static: ST 2086 mastering display, CTA-861.3 MaxCLL/MaxFALL | all: [`Hdr10`], the HEVC and AV1 codings, BT.2390 tone mapping from it |
 //! | HLG | HLG, BT.2020 | none needed (the display's peak sets the OOTF) | all: [`hdr`](super)'s OOTF |
-//! | HDR10+ | as HDR10 | dynamic, per scene or frame: SMPTE ST 2094-40 (ITU-T T.35 payload) | the data model and its tone curve: [`Hdr10Plus`]; parsing the T.35 payload is still to do |
+//! | HDR10+ | as HDR10 | dynamic, per scene or frame: SMPTE ST 2094-40 (ITU-T T.35 payload) | the data model, its tone curve and its T.35 payload: [`Hdr10Plus`] |
 //! | Dolby Vision | per profile: an HDR10, SDR or HLG base layer, or the proprietary IPT-PQ-c2 | the RPU (per frame, proprietary), the configuration record | the profiles, their base layers and the configuration record: [`DolbyVision`]; RPU and reshaping are Dolby's (licensed), not here |
 //!
 //! What a player does: HDR10 tone-maps with the static metadata, HDR10+
@@ -16,6 +16,7 @@
 use crate::cicp::Cicp;
 #[cfg(feature = "display")]
 pub mod edid;
+mod hdr10plus;
 use crate::hdr::ToneMap;
 use crate::math::{self, round};
 use crate::primaries::Chromaticities;
