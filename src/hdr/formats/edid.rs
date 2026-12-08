@@ -1,7 +1,7 @@
 //! What a display says about its colour in its EDID: the VESA E-EDID 1.4
 //! base block (primaries, white, bit depth, name) and the CTA-861 extension's
 //! HDR Static Metadata, Colorimetry and vendor-specific video data blocks
-//! (HDR10+, Dolby Vision).
+//! (HDR10+, Dolby Vision), and DisplayID 2.x's Display Parameters.
 
 use alloc::string::String;
 
@@ -13,6 +13,10 @@ const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
 pub const BLOCK: usize = 128;
 /// The CTA-861 extension's tag.
 const CTA_TAG: u8 = 0x02;
+/// The DisplayID extension's tag.
+const DISPLAYID_TAG: u8 = 0x70;
+/// DisplayID 2.x's Display Parameters data block tag.
+const DISPLAY_PARAMETERS: u8 = 0x21;
 /// The data block tag that carries an extended tag.
 const EXTENDED: u8 = 7;
 /// Extended tags.
@@ -42,17 +46,38 @@ pub struct Edid {
     pub hdr10_plus: bool,
     /// A Dolby Vision vendor-specific video data block.
     pub dolby_vision: bool,
+    /// DisplayID 2.x's Display Parameters data block: the panel's native
+    /// figures, kept apart from the base block's and CTA-861's.
+    pub display_parameters: Option<DisplayParameters>,
 }
 
 /// CTA-861.3's HDR Static Metadata data block.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct HdrStatic {
     pub eotfs: Eotfs,
-    /// Desired content max luminance, cd/m².
+    /// Desired content max luminance, cd/m², `50 * 2^(cv / 32)`; `None`
+    /// when the byte is absent or 0 (not given: 50 cd/m² is no HDR claim).
     pub max_luminance: Option<f64>,
-    /// Desired content max frame-average luminance, cd/m².
+    /// Desired content max frame-average luminance, cd/m², as the max;
+    /// `None` when absent or 0.
     pub max_frame_average: Option<f64>,
-    /// Desired content min luminance, cd/m² (needs the max).
+    /// Desired content min luminance, cd/m², `max * (cv / 255)^2 / 100`;
+    /// `None` when the byte or the max is absent. Code 0 is `Some(0.0)`,
+    /// the panel's claim of true black (OLEDs, and many LCDs say it too).
+    pub min_luminance: Option<f64>,
+}
+
+/// DisplayID 2.x's Display Parameters data block, the colour parts.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DisplayParameters {
+    /// Native primaries and white, 12-bit precision; `None` for u'v'
+    /// coordinates with no x, y.
+    pub chromaticities: Option<Chromaticities>,
+    /// Native max luminance over the full screen, cd/m².
+    pub max_full: Option<f64>,
+    /// Native max luminance on a 10% window, cd/m².
+    pub max_window: Option<f64>,
+    /// Native min luminance, cd/m².
     pub min_luminance: Option<f64>,
 }
 
@@ -142,11 +167,66 @@ impl Edid {
             }
         }
         for block in bytes[BLOCK..].as_chunks::<BLOCK>().0 {
-            if block[0] == CTA_TAG && checksum_ok(block) {
-                edid.read_cta(block);
+            if !checksum_ok(block) {
+                continue;
+            }
+            match block[0] {
+                CTA_TAG => edid.read_cta(block),
+                DISPLAYID_TAG => edid.read_displayid(block),
+                _ => {}
             }
         }
         Some(edid)
+    }
+
+    /// Peak luminance, cd/m²: CTA-861.3's desired content max, else
+    /// DisplayID's native max on a 10% window.
+    #[must_use]
+    pub fn peak_luminance(&self) -> Option<f64> {
+        self.hdr
+            .and_then(|h| h.max_luminance)
+            .or_else(|| self.display_parameters?.max_window)
+    }
+
+    /// Full-screen luminance, cd/m²: CTA-861.3's desired content max frame
+    /// average, else DisplayID's native full-coverage max.
+    #[must_use]
+    pub fn frame_average_luminance(&self) -> Option<f64> {
+        self.hdr
+            .and_then(|h| h.max_frame_average)
+            .or_else(|| self.display_parameters?.max_full)
+    }
+
+    /// Black, cd/m²: CTA-861.3's desired content min, else DisplayID's
+    /// native min.
+    #[must_use]
+    pub fn black_luminance(&self) -> Option<f64> {
+        self.hdr
+            .and_then(|h| h.min_luminance)
+            .or_else(|| self.display_parameters?.min_luminance)
+    }
+
+    /// A DisplayID section in an extension block, from byte 1: version,
+    /// payload length, product type, extension count, the data blocks
+    /// (tag, revision, length, payload), its own checksum.
+    fn read_displayid(&mut self, block: &[u8]) {
+        let len = usize::from(block[2]);
+        let Some(section) = block[..BLOCK - 1].get(1..len + 6) else {
+            return;
+        };
+        if section[0] >> 4 != 2 || !checksum_ok(section) {
+            return;
+        }
+        let mut data = &section[4..4 + len];
+        while let &[tag, _, n, ref rest @ ..] = data {
+            let Some((payload, next)) = rest.split_at_checked(usize::from(n)) else {
+                break;
+            };
+            if tag == DISPLAY_PARAMETERS {
+                self.display_parameters = display_parameters(payload).or(self.display_parameters);
+            }
+            data = next;
+        }
     }
 
     /// The data block collection of one CTA-861 extension block.
@@ -203,6 +283,41 @@ fn checksum_ok(block: &[u8]) -> bool {
     block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) == 0
 }
 
+/// DisplayID 2.0's Display Parameters payload (29 bytes): coordinates from
+/// byte 9, 12-bit x then y in 3 bytes; luminances from byte 21, binary16
+/// little endian. Feature byte 8, bit 6: the coordinates are CIE 1976 u'v'.
+fn display_parameters(p: &[u8]) -> Option<DisplayParameters> {
+    let p = p.get(..29)?;
+    let ucs = p[8] & 0x40 != 0;
+    let point = |at: usize| {
+        let x = u16::from(p[at]) | u16::from(p[at + 1] & 0x0F) << 8;
+        let y = u16::from(p[at + 1] >> 4) | u16::from(p[at + 2]) << 4;
+        let (a, b) = (f64::from(x) / 4096.0, f64::from(y) / 4096.0);
+        if !ucs {
+            return Some(xy(a, b));
+        }
+        let d = 6.0 * a - 16.0 * b + 12.0;
+        (d > 0.0).then(|| xy(9.0 * a / d, 4.0 * b / d))
+    };
+    let luminance = |at: usize| {
+        let l = crate::half::to_f64(u16::from_le_bytes([p[at], p[at + 1]]));
+        (l.is_finite() && l.is_sign_positive()).then_some(l)
+    };
+    let max = |at: usize| luminance(at).filter(|&l| l > 0.0);
+    let chromaticities = match [9, 12, 15, 18].map(point) {
+        [Some(red), Some(green), Some(blue), Some(white)] => {
+            Some(Chromaticities { red, green, blue, white })
+        }
+        _ => None,
+    };
+    Some(DisplayParameters {
+        chromaticities,
+        max_full: max(21),
+        max_window: max(23),
+        min_luminance: luminance(25),
+    })
+}
+
 /// Byte 20, the video input definition: bits per colour of a digital input.
 fn bits_per_color(input: u8) -> Option<u8> {
     if input & 0x80 == 0 {
@@ -241,6 +356,19 @@ mod tests {
     /// A 10-bit HDR monitor: "DEL", BT.2020-ish primaries, a CTA block with
     /// HDR static metadata, colorimetry and HDR10+.
     fn sample() -> alloc::vec::Vec<u8> {
+        with_cta(&[
+            // HDR static metadata: SDR + PQ + HLG, type 1, max 1000-ish,
+            // frame average 400-ish, min.
+            &[EXTENDED << 5 | 6, HDR_STATIC, 0x0D, 0x01, 138, 96, 10],
+            // Colorimetry: BT.2020 RGB and YCC, DCI-P3.
+            &[EXTENDED << 5 | 3, COLORIMETRY, 0xC0, 0x80],
+            // HDR10+: OUI 90-84-8B, application version 1.
+            &[EXTENDED << 5 | 5, VENDOR_VIDEO, 0x8B, 0x84, 0x90, 0x01],
+        ])
+    }
+
+    /// The sample's base block and a CTA block of `blocks`.
+    fn with_cta(blocks: &[&[u8]]) -> alloc::vec::Vec<u8> {
         let mut edid = alloc::vec![0u8; 2 * BLOCK];
         edid[..8].copy_from_slice(&HEADER);
         // D=4, E=5, L=12: 00100 00101 01100.
@@ -266,15 +394,6 @@ mod tests {
         let cta = &mut edid[BLOCK..];
         cta[0] = CTA_TAG;
         cta[1] = 3;
-        let blocks: &[&[u8]] = &[
-            // HDR static metadata: SDR + PQ + HLG, type 1, max 1000-ish,
-            // frame average 400-ish, min.
-            &[EXTENDED << 5 | 6, HDR_STATIC, 0x0D, 0x01, 138, 96, 10],
-            // Colorimetry: BT.2020 RGB and YCC, DCI-P3.
-            &[EXTENDED << 5 | 3, COLORIMETRY, 0xC0, 0x80],
-            // HDR10+: OUI 90-84-8B, application version 1.
-            &[EXTENDED << 5 | 5, VENDOR_VIDEO, 0x8B, 0x84, 0x90, 0x01],
-        ];
         let mut at = 4;
         for b in blocks {
             cta[at..at + b.len()].copy_from_slice(b);
@@ -324,5 +443,155 @@ mod tests {
         edid[30] ^= 1;
         assert!(Edid::parse(&edid).is_none());
         assert!(Edid::parse(&edid[..64]).is_none());
+    }
+
+    #[test]
+    fn hdr_static_bytes_absent_or_zero() {
+        let hdr = |data: &[u8]| {
+            let mut b = alloc::vec![EXTENDED << 5 | u8::try_from(data.len() + 1).unwrap(), HDR_STATIC];
+            b.extend_from_slice(data);
+            Edid::parse(&with_cta(&[&b])).unwrap().hdr.unwrap()
+        };
+        // Only the EOTFs and descriptors: no luminance.
+        let h = hdr(&[0x05, 0x01]);
+        assert_eq!((h.max_luminance, h.max_frame_average, h.min_luminance), (None, None, None));
+        // A max, no min byte: the min is absent, not 0.
+        let h = hdr(&[0x05, 0x01, 97, 90]);
+        assert_eq!(h.max_luminance, Some(max_luminance(97)));
+        assert_eq!(h.max_frame_average, Some(max_luminance(90)));
+        assert_eq!(h.min_luminance, None);
+        // A min byte of 0 (the ASUS XG27UCG and Samsung S28AG70 say so):
+        // true black.
+        assert_eq!(hdr(&[0x05, 0x01, 97, 90, 0]).min_luminance, Some(0.0));
+        // Max and frame-average codes of 0 are not given; the min goes with
+        // the max.
+        let h = hdr(&[0x05, 0x01, 0, 0, 10]);
+        assert_eq!((h.max_luminance, h.max_frame_average, h.min_luminance), (None, None, None));
+    }
+
+    /// A DisplayID 2.0 extension block holding `blocks`.
+    fn displayid(blocks: &[u8]) -> [u8; BLOCK] {
+        let mut ext = [0u8; BLOCK];
+        ext[0] = DISPLAYID_TAG;
+        let len = blocks.len();
+        ext[1..5].copy_from_slice(&[0x20, u8::try_from(len).unwrap(), 0, 0]);
+        ext[5..5 + len].copy_from_slice(blocks);
+        let sum = ext[1..5 + len].iter().fold(0u8, |s, &b| s.wrapping_add(b));
+        ext[5 + len] = 0u8.wrapping_sub(sum);
+        seal(&mut ext);
+        ext
+    }
+
+    /// Seals a DisplayID section where its length byte says it ends, then
+    /// the block.
+    fn reseal(ext: &mut [u8; BLOCK]) {
+        let end = 5 + usize::from(ext[2]);
+        if end < BLOCK - 1 {
+            ext[end] = 0;
+            let sum = ext[1..=end].iter().fold(0u8, |s, &b| s.wrapping_add(b));
+            ext[end] = 0u8.wrapping_sub(sum);
+        }
+        seal(ext);
+    }
+
+    /// Display Parameters: 60.0 x 33.8 mm, 3840x2160, the sample's
+    /// primaries and D65 in 1/4096, max 600 cd/m² full screen, 1000 on a
+    /// 10% window, min 0x2A66 (0.049988), gamma 2.2; checked against
+    /// edid-decode.
+    const PARAMETERS: [u8; 32] = [
+        0x21, 0x00, 0x1D, 0x58, 0x02, 0x52, 0x01, 0x00, 0x0F, 0x70, 0x08, 0x00, 0xE1, 0xFA, 0x51,
+        0x3D, 0xA4, 0xB0, 0x66, 0x62, 0x0F, 0x01, 0x45, 0x54, 0xB0, 0x60, 0xD0, 0x63, 0x66, 0x2A,
+        0x00, 0x78,
+    ];
+
+    /// The sample's base block, its CTA block if `cta`, and `ext`.
+    fn with_ext(cta: bool, ext: &[u8; BLOCK]) -> alloc::vec::Vec<u8> {
+        let mut edid = if cta { sample() } else { sample()[..BLOCK].to_vec() };
+        edid[126] += 1;
+        seal(&mut edid[..BLOCK]);
+        edid.extend_from_slice(ext);
+        edid
+    }
+
+    #[test]
+    fn displayid_display_parameters_are_read() {
+        let edid = Edid::parse(&with_ext(false, &displayid(&PARAMETERS))).unwrap();
+        let p = edid.display_parameters.unwrap();
+        let c = p.chromaticities.unwrap();
+        assert_eq!((c.red.x, c.red.y), (2785.0 / 4096.0, 1311.0 / 4096.0));
+        assert_eq!((c.white.x, c.white.y), (1281.0 / 4096.0, 1348.0 / 4096.0));
+        assert_eq!((p.max_full, p.max_window), (Some(600.0), Some(1000.0)));
+        assert_eq!(p.min_luminance, Some(crate::half::to_f64(0x2A66)));
+        // No CTA block: DisplayID's figures stand in; the base block's
+        // primaries stay.
+        assert_eq!(edid.peak_luminance(), Some(1000.0));
+        assert_eq!(edid.frame_average_luminance(), Some(600.0));
+        assert_eq!(edid.black_luminance(), p.min_luminance);
+        assert!((edid.chromaticities.red.x - 0.680).abs() < 1.0 / 1024.0);
+        // A CTA block's figures come first.
+        let edid = Edid::parse(&with_ext(true, &displayid(&PARAMETERS))).unwrap();
+        let hdr = edid.hdr.unwrap();
+        assert_eq!(edid.peak_luminance(), hdr.max_luminance);
+        assert_eq!(edid.frame_average_luminance(), hdr.max_frame_average);
+        assert_eq!(edid.black_luminance(), hdr.min_luminance);
+        assert!(edid.display_parameters.is_some());
+    }
+
+    #[test]
+    fn displayid_u_v_and_unset_figures() {
+        let mut block = PARAMETERS;
+        // CIE 1976 u'v': D65 is (0.1978, 0.4683).
+        block[11] = 0x40;
+        let (u, v) = (810u16, 1918u16);
+        block[21..24].copy_from_slice(&[
+            u8::try_from(u & 0xFF).unwrap(),
+            u8::try_from(u >> 8 | (v & 0xF) << 4).unwrap(),
+            u8::try_from(v >> 4).unwrap(),
+        ]);
+        // Max 0 and a negative min: not given.
+        block[24..26].copy_from_slice(&[0, 0]);
+        block[28..30].copy_from_slice(&[0x66, 0xAA]);
+        let p = Edid::parse(&with_ext(false, &displayid(&block))).unwrap().display_parameters.unwrap();
+        let w = p.chromaticities.unwrap().white;
+        assert!((w.x - 0.3127).abs() < 1e-3 && (w.y - 0.3290).abs() < 1e-3, "{w:?}");
+        assert_eq!((p.max_full, p.max_window), (None, Some(1000.0)));
+        assert_eq!(p.min_luminance, None);
+    }
+
+    #[test]
+    fn displayid_1_x_and_broken_sections_are_passed_over() {
+        // DisplayID 1.2 (the ASUS XG27UCG's: timings only); 0x21 is not
+        // Display Parameters there.
+        let mut ext = displayid(&PARAMETERS);
+        ext[1] = 0x12;
+        reseal(&mut ext);
+        assert!(Edid::parse(&with_ext(false, &ext)).unwrap().display_parameters.is_none());
+        // A bad section checksum.
+        let mut ext = displayid(&PARAMETERS);
+        ext[5 + PARAMETERS.len()] ^= 1;
+        seal(&mut ext);
+        assert!(Edid::parse(&with_ext(false, &ext)).unwrap().display_parameters.is_none());
+        // Too short a payload.
+        let mut ext = displayid(&PARAMETERS[..31]);
+        ext[7] = 28;
+        reseal(&mut ext);
+        assert!(Edid::parse(&with_ext(false, &ext)).unwrap().display_parameters.is_none());
+        // Every section and data block length, every truncation: no panic.
+        for len in 0..=255u8 {
+            for at in [2, 7] {
+                let mut ext = displayid(&PARAMETERS);
+                ext[at] = len;
+                reseal(&mut ext);
+                let edid = with_ext(true, &ext);
+                for end in [0, BLOCK, 2 * BLOCK, 3 * BLOCK - 1, 3 * BLOCK] {
+                    let _ = Edid::parse(&edid[..end]);
+                }
+                let read = Edid::parse(&edid).unwrap();
+                assert!(read.hdr.is_some());
+                if len == 29 && at == 7 {
+                    assert!(read.display_parameters.is_some());
+                }
+            }
+        }
     }
 }
