@@ -58,11 +58,19 @@ mod tests {
         assert!(red.iter().all(|&v| v >= 0.0), "{red:?}");
         // Expanded: sRGB red is P3 red, coded in BT.2020.
         let expanded = source_to_signal(&srgb, &p3, &bt2020, GamutMode::Expanded);
-        let p3_red = math::apply(&p3.conversion(&bt2020, Adaptation::Bradford), [1.0, 0.0, 0.0]);
+        let p3_red = math::apply(
+            &p3.conversion(&bt2020, Adaptation::Bradford),
+            [1.0, 0.0, 0.0],
+        );
         let red = math::apply(&expanded, [1.0, 0.0, 0.0]);
         assert!(red.iter().zip(p3_red).all(|(&a, b)| close(a, b, 1e-12)));
         // On an sRGB display both are the same.
         let same = source_to_signal(&srgb, &srgb, &bt2020, GamutMode::Expanded);
-        assert!(same.iter().flatten().zip(exact.iter().flatten()).all(|(&a, &b)| close(a, b, 1e-12)));
+        assert!(
+            same.iter()
+                .flatten()
+                .zip(exact.iter().flatten())
+                .all(|(&a, &b)| close(a, b, 1e-12))
+        );
     }
 }

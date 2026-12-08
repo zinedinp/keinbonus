@@ -32,7 +32,8 @@ impl Hdr10Plus {
             w.put(v, 17);
         }
         w.put(self.average_maxrgb, 17);
-        let percentiles = &self.distribution_maxrgb[..self.distribution_maxrgb.len().min(MAX_ENTRIES)];
+        let percentiles =
+            &self.distribution_maxrgb[..self.distribution_maxrgb.len().min(MAX_ENTRIES)];
         w.put(u32::try_from(percentiles.len()).unwrap_or(0), 4);
         for &(percentage, percentile) in percentiles {
             w.put(u32::from(percentage), 7);
@@ -41,7 +42,8 @@ impl Hdr10Plus {
         w.put(u32::from(self.fraction_bright_pixels), 10);
         // mastering_display_actual_peak_luminance_flag
         w.put(0, 1);
-        let anchors = &self.bezier_curve_anchors[..self.bezier_curve_anchors.len().min(MAX_ENTRIES)];
+        let anchors =
+            &self.bezier_curve_anchors[..self.bezier_curve_anchors.len().min(MAX_ENTRIES)];
         let tone_mapping = self.knee_point != (0, 0) || !anchors.is_empty();
         w.put(u32::from(tone_mapping), 1);
         if tone_mapping {
@@ -97,7 +99,10 @@ impl Hdr10Plus {
             return None;
         }
         if r.get(1)? == 1 {
-            m.knee_point = (u16::try_from(r.get(12)?).ok()?, u16::try_from(r.get(12)?).ok()?);
+            m.knee_point = (
+                u16::try_from(r.get(12)?).ok()?,
+                u16::try_from(r.get(12)?).ok()?,
+            );
             for _ in 0..r.get(4)? {
                 m.bezier_curve_anchors.push(u16::try_from(r.get(10)?).ok()?);
             }
@@ -160,7 +165,17 @@ mod tests {
             targeted_system_display_maximum_luminance: 1000,
             maxscl: [40_000, 38_000, 12_000],
             average_maxrgb: 3_000,
-            distribution_maxrgb: vec![(1, 10), (5, 50), (10, 100), (25, 400), (50, 1_000), (75, 2_000), (90, 8_000), (95, 15_000), (99, 30_000)],
+            distribution_maxrgb: vec![
+                (1, 10),
+                (5, 50),
+                (10, 100),
+                (25, 400),
+                (50, 1_000),
+                (75, 2_000),
+                (90, 8_000),
+                (95, 15_000),
+                (99, 30_000),
+            ],
             fraction_bright_pixels: 12,
             knee_point: (1_024, 2_048),
             bezier_curve_anchors: (1..=15).map(|k| k * 60).collect(),
@@ -198,7 +213,13 @@ mod tests {
         w.put(0b101, 3);
         w.put(0x1FF, 9);
         assert_eq!(w.bytes, [0b1011_1111, 0b1111_0000]);
-        let mut r = Read { bytes: &w.bytes, at: 0 };
-        assert_eq!((r.get(3), r.get(9), r.get(4), r.get(1)), (Some(0b101), Some(0x1FF), Some(0), None));
+        let mut r = Read {
+            bytes: &w.bytes,
+            at: 0,
+        };
+        assert_eq!(
+            (r.get(3), r.get(9), r.get(4), r.get(1)),
+            (Some(0b101), Some(0x1FF), Some(0), None)
+        );
     }
 }

@@ -147,7 +147,11 @@ impl Edid {
         let id = u16::from_be_bytes([base[8], base[9]]);
         let letter = |shift: u16| {
             let code = ((id >> shift) & 0x1F) as u8;
-            if (1..=26).contains(&code) { b'A' + code - 1 } else { b'?' }
+            if (1..=26).contains(&code) {
+                b'A' + code - 1
+            } else {
+                b'?'
+            }
         };
         let mut edid = Self {
             manufacturer: [letter(10), letter(5), letter(0)],
@@ -263,7 +267,10 @@ impl Edid {
                 };
             }
             HDR_STATIC if data.len() >= 2 => {
-                let max = data.get(2).filter(|&&cv| cv != 0).map(|&cv| max_luminance(cv));
+                let max = data
+                    .get(2)
+                    .filter(|&&cv| cv != 0)
+                    .map(|&cv| max_luminance(cv));
                 self.hdr = Some(HdrStatic {
                     eotfs: Eotfs(data[0] & 0x3F),
                     max_luminance: max,
@@ -305,9 +312,12 @@ fn display_parameters(p: &[u8]) -> Option<DisplayParameters> {
     };
     let max = |at: usize| luminance(at).filter(|&l| l > 0.0);
     let chromaticities = match [9, 12, 15, 18].map(point) {
-        [Some(red), Some(green), Some(blue), Some(white)] => {
-            Some(Chromaticities { red, green, blue, white })
-        }
+        [Some(red), Some(green), Some(blue), Some(white)] => Some(Chromaticities {
+            red,
+            green,
+            blue,
+            white,
+        }),
         _ => None,
     };
     Some(DisplayParameters {
@@ -349,7 +359,9 @@ mod tests {
 
     /// Sets a block's checksum byte.
     fn seal(block: &mut [u8]) {
-        let sum = block[..BLOCK - 1].iter().fold(0u8, |s, &b| s.wrapping_add(b));
+        let sum = block[..BLOCK - 1]
+            .iter()
+            .fold(0u8, |s, &b| s.wrapping_add(b));
         block[BLOCK - 1] = 0u8.wrapping_sub(sum);
     }
 
@@ -413,16 +425,25 @@ mod tests {
         assert_eq!(edid.name.as_deref(), Some("HDR Monitor"));
         assert_eq!(edid.bits_per_color, Some(10));
         let c = edid.chromaticities;
-        assert!((c.red.x - 0.680).abs() < 1.0 / 1024.0 && (c.white.y - 0.3290).abs() < 1.0 / 1024.0);
+        assert!(
+            (c.red.x - 0.680).abs() < 1.0 / 1024.0 && (c.white.y - 0.3290).abs() < 1.0 / 1024.0
+        );
         let hdr = edid.hdr.unwrap();
         assert!(hdr.eotfs.sdr() && hdr.eotfs.pq() && hdr.eotfs.hlg() && !hdr.eotfs.hdr_gamma());
         let max = hdr.max_luminance.unwrap();
-        assert!((max - max_luminance(138)).abs() < 1e-9 && (990.0..1010.0).contains(&max), "{max}");
+        assert!(
+            (max - max_luminance(138)).abs() < 1e-9 && (990.0..1010.0).contains(&max),
+            "{max}"
+        );
         assert!((hdr.max_frame_average.unwrap() - max_luminance(96)).abs() < 1e-9);
         assert!((hdr.min_luminance.unwrap() - min_luminance(max, 10)).abs() < 1e-12);
         assert_eq!(
             edid.colorimetry,
-            Colorimetry { bt2020_rgb: true, bt2020_ycc: true, dci_p3: true }
+            Colorimetry {
+                bt2020_rgb: true,
+                bt2020_ycc: true,
+                dci_p3: true
+            }
         );
         assert!(edid.hdr10_plus && !edid.dolby_vision);
     }
@@ -448,13 +469,19 @@ mod tests {
     #[test]
     fn hdr_static_bytes_absent_or_zero() {
         let hdr = |data: &[u8]| {
-            let mut b = alloc::vec![EXTENDED << 5 | u8::try_from(data.len() + 1).unwrap(), HDR_STATIC];
+            let mut b = alloc::vec![
+                EXTENDED << 5 | u8::try_from(data.len() + 1).unwrap(),
+                HDR_STATIC
+            ];
             b.extend_from_slice(data);
             Edid::parse(&with_cta(&[&b])).unwrap().hdr.unwrap()
         };
         // Only the EOTFs and descriptors: no luminance.
         let h = hdr(&[0x05, 0x01]);
-        assert_eq!((h.max_luminance, h.max_frame_average, h.min_luminance), (None, None, None));
+        assert_eq!(
+            (h.max_luminance, h.max_frame_average, h.min_luminance),
+            (None, None, None)
+        );
         // A max, no min byte: the min is absent, not 0.
         let h = hdr(&[0x05, 0x01, 97, 90]);
         assert_eq!(h.max_luminance, Some(max_luminance(97)));
@@ -466,7 +493,10 @@ mod tests {
         // Max and frame-average codes of 0 are not given; the min goes with
         // the max.
         let h = hdr(&[0x05, 0x01, 0, 0, 10]);
-        assert_eq!((h.max_luminance, h.max_frame_average, h.min_luminance), (None, None, None));
+        assert_eq!(
+            (h.max_luminance, h.max_frame_average, h.min_luminance),
+            (None, None, None)
+        );
     }
 
     /// A DisplayID 2.0 extension block holding `blocks`.
@@ -506,7 +536,11 @@ mod tests {
 
     /// The sample's base block, its CTA block if `cta`, and `ext`.
     fn with_ext(cta: bool, ext: &[u8; BLOCK]) -> alloc::vec::Vec<u8> {
-        let mut edid = if cta { sample() } else { sample()[..BLOCK].to_vec() };
+        let mut edid = if cta {
+            sample()
+        } else {
+            sample()[..BLOCK].to_vec()
+        };
         edid[126] += 1;
         seal(&mut edid[..BLOCK]);
         edid.extend_from_slice(ext);
@@ -551,9 +585,15 @@ mod tests {
         // Max 0 and a negative min: not given.
         block[24..26].copy_from_slice(&[0, 0]);
         block[28..30].copy_from_slice(&[0x66, 0xAA]);
-        let p = Edid::parse(&with_ext(false, &displayid(&block))).unwrap().display_parameters.unwrap();
+        let p = Edid::parse(&with_ext(false, &displayid(&block)))
+            .unwrap()
+            .display_parameters
+            .unwrap();
         let w = p.chromaticities.unwrap().white;
-        assert!((w.x - 0.3127).abs() < 1e-3 && (w.y - 0.3290).abs() < 1e-3, "{w:?}");
+        assert!(
+            (w.x - 0.3127).abs() < 1e-3 && (w.y - 0.3290).abs() < 1e-3,
+            "{w:?}"
+        );
         assert_eq!((p.max_full, p.max_window), (None, Some(1000.0)));
         assert_eq!(p.min_luminance, None);
     }
@@ -565,17 +605,32 @@ mod tests {
         let mut ext = displayid(&PARAMETERS);
         ext[1] = 0x12;
         reseal(&mut ext);
-        assert!(Edid::parse(&with_ext(false, &ext)).unwrap().display_parameters.is_none());
+        assert!(
+            Edid::parse(&with_ext(false, &ext))
+                .unwrap()
+                .display_parameters
+                .is_none()
+        );
         // A bad section checksum.
         let mut ext = displayid(&PARAMETERS);
         ext[5 + PARAMETERS.len()] ^= 1;
         seal(&mut ext);
-        assert!(Edid::parse(&with_ext(false, &ext)).unwrap().display_parameters.is_none());
+        assert!(
+            Edid::parse(&with_ext(false, &ext))
+                .unwrap()
+                .display_parameters
+                .is_none()
+        );
         // Too short a payload.
         let mut ext = displayid(&PARAMETERS[..31]);
         ext[7] = 28;
         reseal(&mut ext);
-        assert!(Edid::parse(&with_ext(false, &ext)).unwrap().display_parameters.is_none());
+        assert!(
+            Edid::parse(&with_ext(false, &ext))
+                .unwrap()
+                .display_parameters
+                .is_none()
+        );
         // Every section and data block length, every truncation: no panic.
         for len in 0..=255u8 {
             for at in [2, 7] {

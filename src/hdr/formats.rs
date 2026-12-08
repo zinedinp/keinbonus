@@ -324,7 +324,8 @@ impl Hdr10Plus {
         reason = "codes clipped to their ranges first"
     )]
     pub fn fit_basic_curve(&mut self, target: f64, anchors: usize) {
-        self.targeted_system_display_maximum_luminance = round(math::clip3(0.0, 134_217_727.0, target)) as u32;
+        self.targeted_system_display_maximum_luminance =
+            round(math::clip3(0.0, 134_217_727.0, target)) as u32;
         let peak = self.scene_peak();
         let knee_code = |v: f64| round(math::clip3(0.0, 1.0, v) * 4095.0) as u16;
         if target <= 0.0 || peak <= target {

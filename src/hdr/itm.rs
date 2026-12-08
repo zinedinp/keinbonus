@@ -204,12 +204,28 @@ mod tests {
     #[test]
     fn colours_round_trip_with_and_without_crosstalk() {
         for alpha in [0.0, 0.1, 0.33] {
-            let c = MethodC { alpha, ..MethodC::REPORT };
+            let c = MethodC {
+                alpha,
+                ..MethodC::REPORT
+            };
             let id = math::mul(&c.inverse_crosstalk(), &c.crosstalk());
-            assert!(id.iter().flatten().zip(math::IDENTITY.iter().flatten()).all(|(&a, &b)| close(a, b, 1e-12)));
-            for rgb in [[100.0, 100.0, 100.0], [80.0, 20.0, 5.0], [1.0, 60.0, 30.0], [0.0; 3]] {
+            assert!(
+                id.iter()
+                    .flatten()
+                    .zip(math::IDENTITY.iter().flatten())
+                    .all(|(&a, &b)| close(a, b, 1e-12))
+            );
+            for rgb in [
+                [100.0, 100.0, 100.0],
+                [80.0, 20.0, 5.0],
+                [1.0, 60.0, 30.0],
+                [0.0; 3],
+            ] {
                 let back = c.hdr_to_sdr(c.sdr_to_hdr(rgb));
-                assert!(back.iter().zip(rgb).all(|(&a, b)| close(a, b, 1e-9)), "{alpha} {rgb:?} {back:?}");
+                assert!(
+                    back.iter().zip(rgb).all(|(&a, b)| close(a, b, 1e-9)),
+                    "{alpha} {rgb:?} {back:?}"
+                );
             }
         }
         // Grey stays grey: only luminance changes.
@@ -220,7 +236,17 @@ mod tests {
     #[test]
     fn equation_3_is_bt2020_rounded() {
         let (to_xyz, _) = bt2020();
-        let report = [[0.6370, 0.1446, 0.1689], [0.2627, 0.6780, 0.0593], [0.0, 0.0281, 1.0610]];
-        assert!(to_xyz.iter().flatten().zip(report.iter().flatten()).all(|(&a, &b)| close(a, b, 5e-5)));
+        let report = [
+            [0.6370, 0.1446, 0.1689],
+            [0.2627, 0.6780, 0.0593],
+            [0.0, 0.0281, 1.0610],
+        ];
+        assert!(
+            to_xyz
+                .iter()
+                .flatten()
+                .zip(report.iter().flatten())
+                .all(|(&a, &b)| close(a, b, 5e-5))
+        );
     }
 }
