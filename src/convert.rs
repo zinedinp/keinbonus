@@ -24,6 +24,7 @@ use crate::cicp::Cicp;
 use crate::hdr::{self, Eetf, Luminance, ToneMap};
 use crate::image::Image;
 use crate::math::{self, Mat3};
+use crate::matrix::{self, Matrix};
 use crate::primaries::Adaptation;
 use crate::quant::{self, BitDepth, Range, Signal};
 use crate::{Colour, Error};
@@ -180,22 +181,19 @@ impl Converter {
     }
 }
 
-fn signals(c: &Colour) -> [Signal; 3] {
-    let chroma = if c.matrix.chroma_signed() {
-        Signal::Chroma
-    } else {
-        Signal::Luma
-    };
-    [Signal::Luma, chroma, chroma]
-}
-
 /// `image`, coded as `from`, coded as `to`.
+///
+/// YCgCo-R (H.273 equations 58 to 65) is lifting on codes: a source is
+/// first lifted to GBR codes `extra` bits narrower, a target made from
+/// them, both in 4:4:4 (or monochrome).
 ///
 /// # Errors
 ///
 /// [`Error::Format`] when the image isn't of `from`'s chroma format and
 /// bit depth, what [`Converter::new`] refuses, [`Error::Size`] /
-/// [`Error::Code`] for a malformed image.
+/// [`Error::Code`] for a malformed image, [`Error::Unsupported`] for
+/// subsampled YCgCo-R, [`Error::BitDepth`] when its GBR codes would be
+/// under 8 bits.
 pub fn convert(
     image: &Image,
     from: &Format,
@@ -207,12 +205,54 @@ pub fn convert(
         return Err(Error::Format);
     }
     let converter = Converter::new(&from.cicp, &to.cicp, options)?;
+    let lifted;
+    let (source, src_format) = match converter.from.matrix {
+        Matrix::YCgCoR { extra } => {
+            lifted = ycgco_r_to_gbr(image, extra)?;
+            let format = Format {
+                depth: lifted.depth,
+                chroma: ChromaFormat::Yuv444,
+                ..*from
+            };
+            (&lifted, format)
+        }
+        _ => (image, *from),
+    };
+    let mut result = match converter.to.matrix {
+        Matrix::YCgCoR { extra } => {
+            ycgco_r_check(to.chroma)?;
+            let gbr = Format {
+                depth: narrower(to.depth, extra)?,
+                chroma: ChromaFormat::Yuv444,
+                ..*to
+            };
+            let codes = run(source, src_format, gbr, &converter, options)?;
+            gbr_to_ycgco_r(&codes, *to)?
+        }
+        _ => run(source, src_format, *to, &converter, options)?,
+    };
+    result.alpha = image.alpha.as_ref().map(|a| {
+        a.iter()
+            .map(|&c| quant::requantize(c, from.depth, to.depth, Range::Full, Signal::Luma))
+            .collect()
+    });
+    Ok(result)
+}
+
+/// The colour planes of the conversion, without alpha.
+fn run(
+    image: &Image,
+    from: Format,
+    to: Format,
+    converter: &Converter,
+    options: &Options,
+) -> Result<Image, Error> {
     let (w, h) = (image.width, image.height);
     let n = w * h;
     let src_range = converter.from.range;
     let dst_range = converter.to.range;
-    let src_sig = signals(&converter.from);
-    let dst_sig = signals(&converter.to);
+    let src_sig = converter.from.matrix.signals();
+    let dst_sig = converter.to.matrix.signals();
     let deq = |plane: &[u16], s: Signal| -> Vec<f64> {
         plane
             .iter()
@@ -224,10 +264,10 @@ pub fn convert(
     let y = deq(&image.planes[0], src_sig[0]);
     let (cb, cr) = if from.chroma == ChromaFormat::Monochrome {
         // No colour: neutral differences, or for GBR, grey (B = R = G).
-        if src_sig[1] == Signal::Chroma {
-            (alloc::vec![0.0; n], alloc::vec![0.0; n])
-        } else {
+        if src_sig[1] == Signal::Luma {
             (y.clone(), y.clone())
+        } else {
+            (alloc::vec![0.0; n], alloc::vec![0.0; n])
         }
     } else {
         let up =
@@ -267,12 +307,71 @@ pub fn convert(
             result.planes[k] = q(&sub, dst_sig[k]);
         }
     }
-    result.alpha = image.alpha.as_ref().map(|a| {
-        a.iter()
-            .map(|&c| quant::requantize(c, from.depth, to.depth, Range::Full, Signal::Luma))
-            .collect()
-    });
     Ok(result)
+}
+
+/// YCgCo-R has no subsampled form here: the lifting pairs codes of one
+/// pixel.
+fn ycgco_r_check(chroma: ChromaFormat) -> Result<(), Error> {
+    if matches!(chroma, ChromaFormat::Yuv444 | ChromaFormat::Monochrome) {
+        Ok(())
+    } else {
+        Err(Error::Unsupported("YCgCo-R in subsampled chroma"))
+    }
+}
+
+/// `BitDepthRGB`: `extra` bits under the Y, Cg, Co depth (H.273 equations
+/// 24, 25), 8 at least.
+fn narrower(depth: BitDepth, extra: u8) -> Result<BitDepth, Error> {
+    BitDepth::new(depth.bits().saturating_sub(extra))
+}
+
+/// Y, Cg, Co codes to G, B, R codes `extra` bits narrower (equations 62 to
+/// 65); monochrome as neutral Cg, Co.
+fn ycgco_r_to_gbr(image: &Image, extra: u8) -> Result<Image, Error> {
+    ycgco_r_check(image.chroma)?;
+    let depth = narrower(image.depth, extra)?;
+    let n = image.width * image.height;
+    let mut gbr = Image::new(image.width, image.height, ChromaFormat::Yuv444, depth)?;
+    let c = image.depth.bits();
+    let mid = 1u16 << (c - 1);
+    let max = i32::from(depth.max());
+    for i in 0..n {
+        let (cg, co) = if image.chroma == ChromaFormat::Monochrome {
+            (mid, mid)
+        } else {
+            (image.planes[1][i], image.planes[2][i])
+        };
+        let codes = [image.planes[0][i], cg, co].map(i32::from);
+        let [r, g, b] = matrix::ycgco_r_inverse(codes, c, max).map(code);
+        gbr.planes[0][i] = g;
+        gbr.planes[1][i] = b;
+        gbr.planes[2][i] = r;
+    }
+    Ok(gbr)
+}
+
+/// G, B, R codes to Y, Cg, Co codes at `to`'s depth (equations 58 to 61).
+fn gbr_to_ycgco_r(gbr: &Image, to: Format) -> Result<Image, Error> {
+    let mut out = Image::new(gbr.width, gbr.height, to.chroma, to.depth)?;
+    let c = to.depth.bits();
+    for i in 0..gbr.width * gbr.height {
+        let g = i32::from(gbr.planes[0][i]);
+        let b = i32::from(gbr.planes[1][i]);
+        let r = i32::from(gbr.planes[2][i]);
+        let [y, cg, co] = matrix::ycgco_r_forward([r, g, b], c).map(code);
+        out.planes[0][i] = y;
+        if to.chroma != ChromaFormat::Monochrome {
+            out.planes[1][i] = cg;
+            out.planes[2][i] = co;
+        }
+    }
+    Ok(out)
+}
+
+/// A lifted code: within `0..2^16` for GBR codes of at most 15 bits.
+fn code(v: i32) -> u16 {
+    u16::try_from(v).unwrap_or(if v < 0 { 0 } else { u16::MAX })
 }
 
 #[cfg(test)]
@@ -537,5 +636,150 @@ mod tests {
         let ramp: Vec<u16> = (0..1024).collect();
         img.planes = [ramp.clone(), ramp.clone(), ramp];
         assert_eq!(convert(&img, &f, &f, &Options::default()).unwrap(), img);
+    }
+
+    #[test]
+    fn ycgco_r_carries_gbr_codes_losslessly() {
+        let gbr = Cicp {
+            matrix: MatrixCoefficients::Identity,
+            full_range: true,
+            ..Cicp::BT709
+        };
+        for (matrix, extra) in [
+            (MatrixCoefficients::YCgCoRe, 2),
+            (MatrixCoefficients::YCgCoRo, 1),
+        ] {
+            for full_range in [true, false] {
+                let src = fmt(Cicp { full_range, ..gbr }, 8, ChromaFormat::Yuv444);
+                let dst = fmt(
+                    Cicp {
+                        matrix,
+                        full_range,
+                        ..gbr
+                    },
+                    8 + extra,
+                    ChromaFormat::Yuv444,
+                );
+                // Every 8-bit G and R with a few B: 64 Ki pixels per B.
+                let mut img = Image::new(256, 256, ChromaFormat::Yuv444, src.depth).unwrap();
+                for b in [0u16, 1, 77, 128, 254, 255] {
+                    for i in 0..256 * 256 {
+                        let (g, r) = (i % 256, i / 256);
+                        img.planes[0][i] = u16::try_from(g).unwrap();
+                        img.planes[1][i] = b;
+                        img.planes[2][i] = u16::try_from(r).unwrap();
+                    }
+                    let o = Options::default();
+                    let ycc = convert(&img, &src, &dst, &o).unwrap();
+                    assert_eq!(convert(&ycc, &dst, &src, &o).unwrap(), img, "{matrix:?}");
+                    // Y stays within 8 bits: the lifting doesn't scale.
+                    assert!(ycc.planes[0].iter().all(|&y| y <= 255));
+                }
+            }
+        }
+        // White and red in YCgCo-Ro, 9 bits (equations 58 to 61 by hand).
+        let src = fmt(gbr, 8, ChromaFormat::Yuv444);
+        let ro = fmt(
+            Cicp {
+                matrix: MatrixCoefficients::YCgCoRo,
+                ..gbr
+            },
+            9,
+            ChromaFormat::Yuv444,
+        );
+        let o = Options::default();
+        let white = convert(&pixel(src, [255; 3]), &src, &ro, &o).unwrap();
+        assert_eq!(codes(&white), [255, 256, 256]);
+        let red = convert(&pixel(src, [0, 0, 255]), &src, &ro, &o).unwrap();
+        assert_eq!(codes(&red), [63, 129, 511]);
+        // YCgCo-Re at 8 bits would need 6-bit GBR codes; 4:2:0 has no
+        // YCgCo-R form here.
+        let re8 = fmt(
+            Cicp {
+                matrix: MatrixCoefficients::YCgCoRe,
+                ..gbr
+            },
+            8,
+            ChromaFormat::Yuv444,
+        );
+        assert_eq!(
+            convert(&pixel(src, [0; 3]), &src, &re8, &o),
+            Err(Error::BitDepth(6))
+        );
+        let ro420 = Format {
+            chroma: ChromaFormat::Yuv420,
+            ..ro
+        };
+        assert!(matches!(
+            convert(&pixel(src, [0; 3]), &src, &ro420, &o),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn ycgco_limited_range_differences_are_on_luma_scale() {
+        // H.273 equations 27 to 29, 51 to 53: limited-range R, G, B codes,
+        // then the integer matrix. Green: G = 235, R = B = 16.
+        let gbr = Cicp {
+            matrix: MatrixCoefficients::Identity,
+            full_range: false,
+            ..Cicp::BT709
+        };
+        let ycgco = Cicp {
+            matrix: MatrixCoefficients::YCgCo,
+            ..gbr
+        };
+        let (src, dst) = (
+            fmt(gbr, 8, ChromaFormat::Yuv444),
+            fmt(ycgco, 8, ChromaFormat::Yuv444),
+        );
+        let o = Options::default();
+        let green = convert(&pixel(src, [235, 16, 16]), &src, &dst, &o).unwrap();
+        // Y = Round(117.5 + 8) = 126 (halves up), Cg = Round(117.5 - 8) + 128,
+        // Co = 0 + 128.
+        assert_eq!(codes(&green), [126, 238, 128]);
+        // Equation 55: G = 126 + 110 = 236. YCgCo with equal bit depths
+        // rounds twice, so it isn't lossless (YCgCo-R is).
+        let back = convert(&green, &dst, &src, &o).unwrap();
+        assert_eq!(codes(&back), [236, 16, 16]);
+    }
+
+    #[test]
+    fn ydzdx_and_ipt_c2_round_trip_through_codes() {
+        let xyz = Cicp {
+            primaries: ColourPrimaries::Smpte428,
+            transfer: TransferCharacteristics::Pq,
+            matrix: MatrixCoefficients::Identity,
+            full_range: true,
+        };
+        let ydzdx = Cicp {
+            matrix: MatrixCoefficients::Smpte2085,
+            ..xyz
+        };
+        let hdr = Cicp {
+            matrix: MatrixCoefficients::Identity,
+            full_range: true,
+            ..Cicp::HDR10
+        };
+        let ipt = Cicp {
+            matrix: MatrixCoefficients::IptC2,
+            ..Cicp::HDR10
+        };
+        let o = Options::default();
+        for (rgb, ycc) in [(xyz, ydzdx), (hdr, ipt)] {
+            let (src, dst) = (
+                fmt(rgb, 12, ChromaFormat::Yuv444),
+                fmt(ycc, 12, ChromaFormat::Yuv444),
+            );
+            // Not a dark channel next to bright ones: through PQ LMS (as
+            // with ICtCp) a code of I, P or T is many codes there.
+            for c in [[0, 0, 0], [4095; 3], [1000, 2000, 3000], [3500, 2400, 2600]] {
+                let there = convert(&pixel(src, c), &src, &dst, &o).unwrap();
+                let back = codes(&convert(&there, &dst, &src, &o).unwrap());
+                for k in 0..3 {
+                    assert!(back[k].abs_diff(c[k]) <= 2, "{ycc} {c:?} -> {back:?}");
+                }
+            }
+        }
     }
 }

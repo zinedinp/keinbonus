@@ -151,9 +151,9 @@ code_points! {
         Ictcp = 14, "ICtCp";
         /// IPT-PQ-C2 (SMPTE ST 2128).
         IptC2 = 15, "IPT-C2";
-        /// YCgCo-R, even bit-depth increase.
+        /// YCgCo-R, Y, Cg, Co two bits wider than R, G, B.
         YCgCoRe = 16, "YCgCo-Re";
-        /// YCgCo-R, odd bit-depth increase.
+        /// YCgCo-R, Y, Cg, Co one bit wider than R, G, B.
         YCgCoRo = 17, "YCgCo-Ro";
     }
 }
@@ -230,10 +230,9 @@ impl Cicp {
     ///
     /// # Errors
     ///
-    /// [`Error::Unspecified`] for an unspecified field,
-    /// [`Error::Unsupported`] for a matrix without a reference here yet,
-    /// [`Error::Invalid`] for a combination H.273 doesn't define (ICtCp
-    /// without PQ or HLG, or outside BT.2020).
+    /// [`Error::Unspecified`] for an unspecified field, [`Error::Invalid`]
+    /// for a combination this crate doesn't take (ICtCp without PQ or HLG,
+    /// or outside BT.2020; IPT-C2 without PQ).
     pub fn resolve(&self) -> Result<crate::Colour, Error> {
         crate::Colour::new(self)
     }

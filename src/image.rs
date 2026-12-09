@@ -64,6 +64,12 @@ impl Image {
     ///
     /// [`Error::Size`] or [`Error::Code`].
     pub fn check(&self) -> Result<(), Error> {
+        self.check_with(peak)
+    }
+
+    /// [`check`](Self::check) with `peak` for the largest code of a plane
+    /// (a SIMD kernel): the sizes first, then the codes.
+    pub(crate) fn check_with(&self, peak: impl Fn(&[u16]) -> u16) -> Result<(), Error> {
         let (cw, ch) = self.chroma_size();
         let luma = self.width * self.height;
         if self.width == 0
@@ -76,12 +82,14 @@ impl Image {
             return Err(Error::Size);
         }
         let max = self.depth.max();
-        let over = self
-            .planes
-            .iter()
-            .flatten()
-            .chain(self.alpha.iter().flatten())
-            .any(|&c| c > max);
+        let over = self.planes.iter().chain(&self.alpha).any(|p| peak(p) > max);
         if over { Err(Error::Code) } else { Ok(()) }
     }
+}
+
+/// The largest of `codes`, 0 for none. One maximum over all of them
+/// instead of a test with an exit per code, so compilers vectorize it
+/// (`pmaxuw`, `umax`, ...) for whatever the target has.
+pub(crate) fn peak(codes: &[u16]) -> u16 {
+    codes.iter().fold(0, |m, &c| m.max(c))
 }

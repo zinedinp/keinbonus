@@ -1,10 +1,11 @@
 //! Quantization: real signals to integer codes and back, at any bit depth
-//! from 8 to 16, limited or full range (H.273 equations 20 to 31).
+//! from 8 to 16, limited or full range (H.273 V4 equations 27 to 38, 51
+//! to 53).
 //!
-//! | | luma (and every GBR, alpha signal) | colour difference |
-//! |---|---|---|
-//! | limited | `Round(2^(n-8) * (219 E + 16))` | `Round(2^(n-8) * (224 E + 128))` |
-//! | full | `Round((2^n - 1) E)` | `Round((2^n - 1) E + 2^(n-1))` |
+//! | | luma (and every GBR, alpha signal) | colour difference | YCgCo's Cg, Co |
+//! |---|---|---|---|
+//! | limited | `Round(2^(n-8) * (219 E + 16))` | `Round(2^(n-8) * (224 E + 128))` | `Round(2^(n-8) * (219 E + 128))` |
+//! | full | `Round((2^n - 1) E)` | `Round((2^n - 1) E + 2^(n-1))` | as colour difference |
 //!
 //! Both clipped to `0..2^n`. In limited range the codes outside the
 //! nominal span (foot- and headroom) are kept, not clipped: they carry
@@ -86,6 +87,11 @@ pub enum Signal {
     Luma,
     /// -0.5..0.5, centred on the middle code.
     Chroma,
+    /// -0.5..0.5, centred on the middle code, on luma's scale: YCgCo's Cg
+    /// and Co, which H.273 forms from R, G, B codes (equations 27 to 29,
+    /// 52 and 53), so limited range spans 219, not 224, steps per unit.
+    /// The same as [`Chroma`](Self::Chroma) in full range.
+    Difference,
 }
 
 /// The code of `e`.
@@ -94,14 +100,15 @@ pub fn quantize(e: f64, depth: BitDepth, range: Range, signal: Signal) -> u16 {
     if e.is_nan() {
         return match signal {
             Signal::Luma => 0,
-            Signal::Chroma => quantize(0.0, depth, range, signal),
+            Signal::Chroma | Signal::Difference => quantize(0.0, depth, range, signal),
         };
     }
     let code = match (range, signal) {
         (Range::Limited, Signal::Luma) => depth.scale() * (219.0 * e + 16.0),
         (Range::Limited, Signal::Chroma) => depth.scale() * (224.0 * e + 128.0),
+        (Range::Limited, Signal::Difference) => depth.scale() * (219.0 * e + 128.0),
         (Range::Full, Signal::Luma) => depth.full() * e,
-        (Range::Full, Signal::Chroma) => depth.full() * e + depth.mid(),
+        (Range::Full, Signal::Chroma | Signal::Difference) => depth.full() * e + depth.mid(),
     };
     #[allow(
         clippy::cast_possible_truncation,
@@ -119,8 +126,9 @@ pub fn dequantize(code: u16, depth: BitDepth, range: Range, signal: Signal) -> f
     match (range, signal) {
         (Range::Limited, Signal::Luma) => (d / depth.scale() - 16.0) / 219.0,
         (Range::Limited, Signal::Chroma) => (d / depth.scale() - 128.0) / 224.0,
+        (Range::Limited, Signal::Difference) => (d / depth.scale() - 128.0) / 219.0,
         (Range::Full, Signal::Luma) => d / depth.full(),
-        (Range::Full, Signal::Chroma) => (d - depth.mid()) / depth.full(),
+        (Range::Full, Signal::Chroma | Signal::Difference) => (d - depth.mid()) / depth.full(),
     }
 }
 
@@ -137,7 +145,7 @@ pub fn requantize(code: u16, from: BitDepth, to: BitDepth, range: Range, signal:
 pub fn nominal(depth: BitDepth, range: Range, signal: Signal) -> (u16, u16) {
     let (lo, hi) = match signal {
         Signal::Luma => (0.0, 1.0),
-        Signal::Chroma => (-0.5, 0.5),
+        Signal::Chroma | Signal::Difference => (-0.5, 0.5),
     };
     (
         quantize(lo, depth, range, signal),
@@ -151,6 +159,7 @@ mod tests {
 
     const L: Signal = Signal::Luma;
     const C: Signal = Signal::Chroma;
+    const D: Signal = Signal::Difference;
 
     #[test]
     fn nominal_codes() {
@@ -169,6 +178,11 @@ mod tests {
         assert_eq!(nominal(d(8), Full, C), (1, 255));
         assert_eq!(quantize(0.0, d(10), Limited, C), 512);
         assert_eq!(BitDepth::B14.max(), 16383);
+        // YCgCo's differences on luma's scale: H.273 eqs. 27, 52 with
+        // G = 235, R = B = 16 give Round(117.5 - 8) + 128 = 238.
+        assert_eq!(nominal(d(8), Limited, D), (19, 238));
+        assert_eq!(quantize(0.0, d(8), Limited, D), 128);
+        assert_eq!(nominal(d(8), Full, D), nominal(d(8), Full, C));
     }
 
     #[test]
@@ -176,7 +190,7 @@ mod tests {
         for bits in 8..=16 {
             let depth = BitDepth::new(bits).unwrap();
             for range in [Range::Limited, Range::Full] {
-                for signal in [L, C] {
+                for signal in [L, C, D] {
                     for code in 0..=depth.max() {
                         let e = dequantize(code, depth, range, signal);
                         assert_eq!(
@@ -195,7 +209,7 @@ mod tests {
         for code in 0..=255u16 {
             for to in [BitDepth::B10, BitDepth::B12, BitDepth::B16] {
                 let shift = to.bits() - 8;
-                for signal in [L, C] {
+                for signal in [L, C, D] {
                     assert_eq!(
                         requantize(code, BitDepth::B8, to, Range::Limited, signal),
                         code << shift

@@ -1,5 +1,5 @@
 //! Fixed-point fast paths, scalar: the definition the SIMD kernels of
-//! [`simd`](crate::simd) (feature `simd`) reproduce bit for bit.
+//! `simd` (feature `simd`) reproduce bit for bit.
 //!
 //! [`Pipeline`] covers every conversion that is affine on the codes: both
 //! sides share curve and primaries and use a linear matrix (GBR, NCL,
@@ -34,12 +34,12 @@ pub mod light;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::Error;
 use crate::chroma::{ChromaFormat, ChromaLocation, Upsample};
 use crate::convert::{Converter, Format, Options};
 use crate::image::Image;
 use crate::math::{self, Mat3};
 use crate::quant::{BitDepth, Range, Signal};
-use crate::{Colour, Error};
 
 /// The most fractional bits of a coefficient's high part; each output row
 /// takes as many as its sums allow in `i32` (at least [`MIN_FRAC`]).
@@ -337,6 +337,16 @@ impl<const T: usize, const P: usize> Interior<T, P> {
     }
 }
 
+/// Whether every output `i` of `taps` is 4 times sample `i`: its taps
+/// read that sample alone (others weigh 0), weights summing to 4. So it is
+/// for horizontal factor 1 (4:4:0, 4:4:4) and for a single column, whose
+/// clamped taps all read it; the horizontal pass then needs no taps.
+fn is_unit<const T: usize>(taps: &[[(usize, i32); T]]) -> bool {
+    taps.iter().enumerate().all(|(i, t)| {
+        t.iter().all(|&(k, w)| w == 0 || k == i) && t.iter().map(|t| t.1).sum::<i32>() == 4
+    })
+}
+
 /// The taps of every output column and row of an upsampling.
 pub struct UpPlan {
     pub(crate) cw: usize,
@@ -344,6 +354,9 @@ pub struct UpPlan {
     pub(crate) x: Vec<[(usize, i32); 2]>,
     pub(crate) y: Vec<[(usize, i32); 2]>,
     pub(crate) inner: Option<Interior<2, 2>>,
+    /// Output `x` is `4 src[x]` (see [`is_unit`]): the horizontal pass is
+    /// [`widen_row`] by 2 bits.
+    pub(crate) unit: bool,
 }
 
 impl UpPlan {
@@ -371,6 +384,7 @@ impl UpPlan {
         Ok(Self {
             cw,
             ch,
+            unit: is_unit(&x),
             x,
             y: (0..height)
                 .map(|y| up_taps(y, sy, oy2, ch, filter))
@@ -387,6 +401,9 @@ pub struct DownPlan {
     pub(crate) x: Vec<[(usize, i32); 3]>,
     pub(crate) y: Vec<[(usize, i32); 3]>,
     pub(crate) inner: Option<Interior<3, 1>>,
+    /// Output `i` is `4 src[i]` before rounding (see [`is_unit`]): the
+    /// horizontal pass is [`down_unit_row`].
+    pub(crate) unit: bool,
 }
 
 impl DownPlan {
@@ -415,6 +432,7 @@ impl DownPlan {
         Ok(Self {
             cw,
             ch,
+            unit: is_unit(&x),
             x,
             y: (0..ch).map(|j| down_taps(j, sy, oy2, height)).collect(),
             inner,
@@ -438,9 +456,21 @@ pub(crate) fn narrow_row(src: &[i32], max: u16, out: &mut [u16]) {
     }
 }
 
-/// One chroma row (`cw` samples) to full width, weights in quarters.
+/// One chroma row (`cw` samples) to full width, weights in quarters; for
+/// a [`UpPlan::unit`] plan (horizontal factor 1) [`widen_row`] by 2 bits,
+/// the taps' sums without the taps.
 #[inline(always)]
 pub(crate) fn up_h_row(src: &[u16], plan: &UpPlan, out: &mut [i32]) {
+    if plan.unit {
+        widen_row(src, 2, out);
+    } else {
+        up_h_taps(src, plan, out);
+    }
+}
+
+/// [`up_h_row`] through the taps, whatever the plan.
+#[inline(always)]
+pub(crate) fn up_h_taps(src: &[u16], plan: &UpPlan, out: &mut [i32]) {
     let width = plan.x.len();
     let edge = |out: &mut [i32], xs: core::ops::Range<usize>| {
         for x in xs {
@@ -484,9 +514,33 @@ pub(crate) fn down_v_row(r: [&[i32]; 3], w: [i32; 3], out: &mut [i32]) {
 
 /// A vertically filtered full-width row to `cw` codes: horizontal taps,
 /// rounding (weights sum to 16 over both passes, `frac` more bits in the
-/// values) and clipping to `0..=max`.
+/// values) and clipping to `0..=max`; for a [`DownPlan::unit`] plan
+/// (horizontal factor 1) [`down_unit_row`].
 #[inline(always)]
 pub(crate) fn down_h_row(src: &[i32], plan: &DownPlan, frac: u32, max: u16, out: &mut [u16]) {
+    if plan.unit {
+        down_unit_row(src, frac, max, out);
+    } else {
+        down_h_taps(src, plan, frac, max, out);
+    }
+}
+
+/// [`down_h_row`] for a [`DownPlan::unit`] plan: the sums of the taps
+/// without the taps (`4 v` is `4 v + 0 + 0` or, a single column at factor
+/// 2, `v + 2 v + v`, in `i32`, wrapping too), which the compiler
+/// vectorizes.
+#[inline(always)]
+pub(crate) fn down_unit_row(src: &[i32], frac: u32, max: u16, out: &mut [u16]) {
+    let shift = frac + 4;
+    let half = 1i32 << (shift - 1);
+    for (o, &v) in out.iter_mut().zip(src) {
+        *o = narrow((half + 4 * v) >> shift, max);
+    }
+}
+
+/// [`down_h_row`] through the taps, whatever the plan.
+#[inline(always)]
+pub(crate) fn down_h_taps(src: &[i32], plan: &DownPlan, frac: u32, max: u16, out: &mut [u16]) {
     let shift = frac + 4;
     let half = 1i32 << (shift - 1);
     let edge = |out: &mut [u16], is: core::ops::Range<usize>| {
@@ -622,8 +676,11 @@ fn dequant_affine(depth: BitDepth, range: Range, signal: Signal) -> (f64, f64) {
     match (range, signal) {
         (Range::Limited, Signal::Luma) => (1.0 / (219.0 * s), -16.0 / 219.0),
         (Range::Limited, Signal::Chroma) => (1.0 / (224.0 * s), -128.0 / 224.0),
+        (Range::Limited, Signal::Difference) => (1.0 / (219.0 * s), -128.0 / 219.0),
         (Range::Full, Signal::Luma) => (1.0 / full, 0.0),
-        (Range::Full, Signal::Chroma) => (1.0 / full, -f64::from(1u32 << (n - 1)) / full),
+        (Range::Full, Signal::Chroma | Signal::Difference) => {
+            (1.0 / full, -f64::from(1u32 << (n - 1)) / full)
+        }
     }
 }
 
@@ -634,18 +691,12 @@ pub(crate) fn quant_affine(depth: BitDepth, range: Range, signal: Signal) -> (f6
     match (range, signal) {
         (Range::Limited, Signal::Luma) => (219.0 * s, 16.0 * s),
         (Range::Limited, Signal::Chroma) => (224.0 * s, 128.0 * s),
+        (Range::Limited, Signal::Difference) => (219.0 * s, 128.0 * s),
         (Range::Full, Signal::Luma) => (f64::from(depth.max()), 0.0),
-        (Range::Full, Signal::Chroma) => (f64::from(depth.max()), f64::from(1u32 << (n - 1))),
+        (Range::Full, Signal::Chroma | Signal::Difference) => {
+            (f64::from(depth.max()), f64::from(1u32 << (n - 1)))
+        }
     }
-}
-
-fn signals(c: &Colour) -> [Signal; 3] {
-    let chroma = if c.matrix.chroma_signed() {
-        Signal::Chroma
-    } else {
-        Signal::Luma
-    };
-    [Signal::Luma, chroma, chroma]
 }
 
 /// The fast form of [`convert::convert`](crate::convert::convert) for
@@ -683,7 +734,7 @@ impl Pipeline {
             return Err(unsupported);
         };
         let m = math::mul(&to_ycc, &to_rgb);
-        let (src, dst) = (signals(conv.from()), signals(conv.to()));
+        let (src, dst) = (conv.from().matrix.signals(), conv.to().matrix.signals());
         let fine = f64::from(1u32 << FINE);
         let deq = [0, 1, 2].map(|j| dequant_affine(from.depth, conv.from().range, src[j]));
         let q = [0, 1, 2].map(|k| quant_affine(to.depth, conv.to().range, dst[k]));
@@ -732,7 +783,7 @@ impl Pipeline {
         reason = "one row loop with its caches, read top to bottom"
     )]
     pub(crate) fn run_with(&self, image: &Image, k: &dyn Kernels) -> Result<Image, Error> {
-        image.check()?;
+        image.check_with(|codes| k.peak(codes))?;
         let (from, to) = (&self.from, &self.to);
         if image.chroma != from.chroma || image.depth != from.depth {
             return Err(Error::Format);
@@ -870,6 +921,10 @@ pub(crate) trait Kernels {
     fn up_v(&self, a: &[i32], b: &[i32], wa: i32, wb: i32, out: &mut [i32]);
     fn down_v(&self, r: [&[i32]; 3], w: [i32; 3], out: &mut [i32]);
     fn down_h(&self, src: &[i32], plan: &DownPlan, frac: u32, max: u16, out: &mut [u16]);
+    /// The largest code, for [`Image::check`].
+    fn peak(&self, codes: &[u16]) -> u16 {
+        crate::image::peak(codes)
+    }
 }
 
 pub(crate) struct Scalar;
@@ -1012,7 +1067,83 @@ pub(crate) mod tests {
         }
     }
 
+    /// Pseudo-random values in `-top..=top` (fixed seed), the first three
+    /// `-top`, 0 and `top`.
+    fn signed(n: usize, top: i32, seed: u32) -> Vec<i32> {
+        let mut s = seed;
+        let span = 2 * u64::from(top.unsigned_abs()) + 1;
+        (0..n)
+            .map(|i| match i {
+                0 => -top,
+                1 => 0,
+                2 => top,
+                _ => {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let r = (u64::from(s) << 16 ^ u64::from(s >> 7)) % span;
+                    i32::try_from(r).unwrap() - top
+                }
+            })
+            .collect()
+    }
+
     #[test]
+    fn unit_horizontal_passes_are_the_tap_walk() {
+        let mut units = 0;
+        for w in 1..=40 {
+            let seed = u32::try_from(w).unwrap();
+            for format in [
+                ChromaFormat::Yuv420,
+                ChromaFormat::Yuv422,
+                ChromaFormat::Yuv440,
+                ChromaFormat::Yuv444,
+            ] {
+                // Factor 1, or a single column.
+                let unit = format.factors().0 == 1 || w == 1;
+                for location in ChromaLocation::ALL {
+                    let (cw, ch) = format.plane(w, 2);
+                    for filter in [Upsample::Linear, Upsample::Nearest] {
+                        let plan = UpPlan::new(cw * ch, w, 2, format, location, filter).unwrap();
+                        assert_eq!(plan.unit, unit, "up {w} {format:?} {location:?}");
+                        for bits in 8..=16 {
+                            let depth = BitDepth::new(bits).unwrap();
+                            let src = &noise(cw, 1, ChromaFormat::Yuv444, depth, seed).planes[0];
+                            let (mut fast, mut taps) = (vec![-1; w], vec![-1; w]);
+                            up_h_row(src, &plan, &mut fast);
+                            up_h_taps(src, &plan, &mut taps);
+                            assert_eq!(
+                                fast, taps,
+                                "up {w} {format:?} {location:?} {filter:?} {bits}"
+                            );
+                        }
+                    }
+                    let plan = DownPlan::new(w * 2, w, 2, format, location).unwrap();
+                    assert_eq!(plan.unit, unit, "down {w} {format:?} {location:?}");
+                    for bits in 8..=16 {
+                        let max = BitDepth::new(bits).unwrap().max();
+                        for frac in [0, FINE, FINE_OUT] {
+                            // Vertical sums (weights 4) of values with
+                            // `frac` bits, either sign, past `max`.
+                            let top = (i32::from(max) + 1) << (frac + 3);
+                            let src = signed(w, top, seed + frac);
+                            let (mut fast, mut taps) = (vec![1; cw], vec![1; cw]);
+                            down_h_row(&src, &plan, frac, max, &mut fast);
+                            down_h_taps(&src, &plan, frac, max, &mut taps);
+                            assert_eq!(
+                                fast, taps,
+                                "down {w} {format:?} {location:?} {bits} {frac}"
+                            );
+                        }
+                    }
+                    units += usize::from(unit);
+                }
+            }
+        }
+        // 4:4:0 and 4:4:4 at every width, the others at width 1.
+        assert_eq!(units, (2 * 40 + 2) * ChromaLocation::ALL.len());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one table of cases")]
     fn affine_conversions_are_within_one_code_of_the_reference() {
         use ChromaFormat::{Yuv420, Yuv422, Yuv444};
         let gbr = |full| Cicp {
@@ -1084,6 +1215,18 @@ pub(crate) mod tests {
             (
                 fmt(gbr(false), 12, Yuv444, loc),
                 fmt(ycgco, 12, Yuv420, ChromaLocation::Bottom),
+            ),
+            (
+                fmt(gbr(false), 10, Yuv444, loc),
+                fmt(
+                    Cicp {
+                        full_range: false,
+                        ..ycgco
+                    },
+                    10,
+                    Yuv444,
+                    loc,
+                ),
             ),
             (
                 fmt(

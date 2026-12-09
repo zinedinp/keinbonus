@@ -1,0 +1,480 @@
+//! Per-code tables: code to light ([`DecodeTable`]) and light to code
+//! ([`EncodeTable`]), the reference's own values and boundaries.
+
+use alloc::vec::Vec;
+
+use crate::hdr::{self, Eetf, Luminance};
+use crate::quant::{self, BitDepth, Range, Signal};
+use crate::transfer::Curve;
+use crate::{Colour, Error};
+
+use super::super::{MAX_BITS, quant_affine};
+
+/// Code to display light (cd/m²) for one curve, range and depth: the
+/// reference's [`hdr::to_nits`] of each dequantized code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodeTable {
+    nits: Vec<f64>,
+}
+
+impl DecodeTable {
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for HLG (its OOTF mixes the channels) or a
+    /// depth above [`MAX_BITS`].
+    pub fn new(colour: &Colour, depth: BitDepth, lum: &Luminance) -> Result<Self, Error> {
+        check(colour.curve, depth)?;
+        let luma = colour.primaries.luminance();
+        Ok(Self::of(depth, colour.range, |e| {
+            hdr::to_nits(colour.curve, [e; 3], lum, luma)[0]
+        }))
+    }
+
+    /// HLG codes to scene light, `Curve::Hlg.decode` of each code: what
+    /// the OOTF takes.
+    pub(crate) fn hlg_scene(depth: BitDepth, range: Range) -> Self {
+        Self::of(depth, range, |e| Curve::Hlg.decode(e))
+    }
+
+    fn of(depth: BitDepth, range: Range, f: impl Fn(f64) -> f64) -> Self {
+        let nits = (0..=depth.max())
+            .map(|c| f(quant::dequantize(c, depth, range, Signal::Luma)))
+            .collect();
+        Self { nits }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn get(&self, code: u16) -> f64 {
+        self.nits[usize::from(code)]
+    }
+}
+
+fn check(curve: Curve, depth: BitDepth) -> Result<(), Error> {
+    if curve == Curve::Hlg {
+        return Err(Error::Unsupported("HLG mixes the channels"));
+    }
+    if depth.bits() > MAX_BITS {
+        return Err(Error::Unsupported("tables above 12 bits"));
+    }
+    Ok(())
+}
+
+/// `f64` values in their order as `i64`s (an involution).
+fn key(x: f64) -> i64 {
+    #[allow(clippy::cast_possible_wrap, reason = "the bits, reinterpreted")]
+    let b = x.to_bits() as i64;
+    #[allow(
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "a mask of the low 63 bits"
+    )]
+    let mask = (((b >> 63) as u64) >> 1) as i64;
+    b ^ mask
+}
+
+fn unkey(k: i64) -> f64 {
+    #[allow(
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "a mask of the low 63 bits"
+    )]
+    let mask = (((k >> 63) as u64) >> 1) as i64;
+    #[allow(clippy::cast_sign_loss, reason = "the bits, reinterpreted")]
+    f64::from_bits((k ^ mask) as u64)
+}
+
+/// A cubic over one octave `[2^e, 2^(e+1))` in `u = L / 2^e - 1`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cubic([f64; 4]);
+
+impl Cubic {
+    /// Through `g` at four Chebyshev nodes of the octave.
+    fn fit(e: i32, g: impl Fn(f64) -> f64) -> Self {
+        let base = libm::exp2(f64::from(e));
+        let nodes = [0, 1, 2, 3].map(|i| {
+            let theta = core::f64::consts::PI * (2.0 * f64::from(i) + 1.0) / 8.0;
+            0.5 - 0.5 * libm::cos(theta)
+        });
+        // Vandermonde system, Gaussian elimination with partial pivoting.
+        let mut m = nodes.map(|u| [1.0, u, u * u, u * u * u, g(base * (1.0 + u))]);
+        for col in 0..4 {
+            let pivot = (col..4)
+                .max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))
+                .unwrap_or(col);
+            m.swap(col, pivot);
+            for row in 0..4 {
+                if row != col && m[col][col] != 0.0 {
+                    let f = m[row][col] / m[col][col];
+                    for k in col..5 {
+                        m[row][k] -= f * m[col][k];
+                    }
+                }
+            }
+        }
+        Self([0, 1, 2, 3].map(|i| {
+            if m[i][i] == 0.0 {
+                0.0
+            } else {
+                m[i][4] / m[i][i]
+            }
+        }))
+    }
+
+    #[inline]
+    fn eval(&self, u: f64) -> f64 {
+        let [a, b, c, d] = self.0;
+        ((d * u + c) * u + b) * u + a
+    }
+}
+
+/// How far from a rounding boundary (in codes) the tables decide: closer,
+/// the reference itself does. Far above the reference's own rounding noise
+/// (libm's `pow` is within an ulp, about 1e-13 of a code), so outside
+/// these windows its result can't differ from the side the table sees.
+pub const MARGIN: f64 = 1e-9;
+
+/// The signal an [`EncodeTable`] quantizes, from its input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Encoder {
+    /// Display light through `hdr::from_nits`.
+    Nits {
+        curve: Curve,
+        lum: Luminance,
+        luma: [f64; 3],
+    },
+    /// HLG scene light through the OETF (after the inverse OOTF).
+    HlgScene,
+    /// Light before tone mapping through the EETF, the clipping and
+    /// `hdr::from_nits`: [`Converter::light_of_nits`] after the gamut,
+    /// and the encoding, of one component (each is per component).
+    ///
+    /// [`Converter::light_of_nits`]: crate::convert::Converter::light_of_nits
+    Mapped {
+        curve: Curve,
+        lum: Luminance,
+        luma: [f64; 3],
+        eetf: Eetf,
+        peak: f64,
+        floor: f64,
+    },
+}
+
+impl Encoder {
+    fn signal(&self, x: f64) -> f64 {
+        match *self {
+            Self::Nits { curve, lum, luma } => hdr::from_nits(curve, [x; 3], &lum, luma)[0],
+            Self::HlgScene => Curve::Hlg.encode(x),
+            Self::Mapped {
+                curve,
+                lum,
+                luma,
+                eetf,
+                peak,
+                floor,
+            } => {
+                let l = eetf.apply_nits([x; 3])[0].min(peak).max(floor);
+                hdr::from_nits(curve, [l; 3], &lum, luma)[0]
+            }
+        }
+    }
+}
+
+/// Display light (cd/m²) to code for one curve, range and depth: exactly
+/// the reference's `quantize(from_nits(L))`.
+///
+/// Code `k` begins where the code before rounding, `q(L)`, passes
+/// `k - 1/2`. Each boundary gets a window: `lo[k]`, the least light with
+/// `q >= k - 1/2 - MARGIN`, and `hi[k]`, the least with
+/// `q >= k - 1/2 + MARGIN`. Below `lo[k]` the code is under `k`, from
+/// `hi[k]` on at least `k`; in between the reference decides (its ulp-level
+/// wobble can make it non-monotone there, which a single threshold would
+/// get wrong).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodeTable {
+    /// Per code `k`; index 0 is minus infinity, unreachable codes plus
+    /// infinity.
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    max: u16,
+    /// Octave of the first cubic, and the cubics: one per octave from the
+    /// first positive boundary to the last finite one.
+    first: i32,
+    cubics: Vec<Cubic>,
+    encoder: Encoder,
+    range: Range,
+    depth: BitDepth,
+}
+
+/// The least `f64` with `q(x) >= target` (`q` rising, NaN below), or an
+/// infinity, searched from key `from` up; and the key below it. Where the
+/// reference wobbles near `target`, any `f64` where the comparison turns
+/// (its key's predecessor below, it above): what the windows allow for.
+///
+/// The keys rise with the `f64`s, so a search over them is a bisection's:
+/// here first galloping from `from` by `hint` keys (the last search's
+/// distance), then the secant in keys (smooth curves are near linear
+/// there), each step a bisection where the last didn't halve the bracket.
+/// About a dozen evaluations where bisection takes 64.
+fn least(q: &impl Fn(f64) -> f64, target: f64, from: i64, hint: i64) -> (f64, i64) {
+    let above = |v: f64| v >= target;
+    let max = key(f64::MAX);
+    let (mut lo, mut ql) = (from, q(unkey(from)));
+    if above(ql) {
+        return (f64::NEG_INFINITY, lo);
+    }
+    let qmax = q(f64::MAX);
+    if !above(qmax) {
+        return (f64::INFINITY, lo);
+    }
+    // An upper end: gallop.
+    let (mut hi, mut qh) = (max, qmax);
+    let mut step = i128::from(hint.max(1));
+    loop {
+        let k = i128::from(lo) + step;
+        if k >= i128::from(hi) {
+            break;
+        }
+        let k = i64::try_from(k).unwrap_or(max);
+        let v = q(unkey(k));
+        if above(v) {
+            (hi, qh) = (k, v);
+            break;
+        }
+        (lo, ql) = (k, v);
+        step *= 4;
+    }
+    // Then the secant, or halves.
+    let mut halve = false;
+    while i128::from(hi) - i128::from(lo) > 1 {
+        let width = i128::from(hi) - i128::from(lo);
+        let mut mid = i128::from(lo) + width / 2;
+        if !halve && ql.is_finite() && qh.is_finite() && qh > ql {
+            #[allow(clippy::cast_precision_loss, reason = "a position, rounded")]
+            let at = (target - ql) / (qh - ql) * width as f64;
+            if at.is_finite() {
+                #[allow(clippy::cast_possible_truncation, reason = "clamped next")]
+                let at = at as i128;
+                mid = i128::from(lo) + at.clamp(1, width - 1);
+            }
+        }
+        let mid = i64::try_from(mid).unwrap_or(lo);
+        let v = q(unkey(mid));
+        if above(v) {
+            (hi, qh) = (mid, v);
+        } else {
+            (lo, ql) = (mid, v);
+        }
+        halve = !halve && 2 * (i128::from(hi) - i128::from(lo)) > width;
+    }
+    (unkey(hi), lo)
+}
+
+impl EncodeTable {
+    /// Two searches per code, a dozen or two evaluations of the reference
+    /// each (milliseconds), so build it once per format.
+    ///
+    /// # Errors
+    ///
+    /// As [`DecodeTable::new`].
+    pub fn new(colour: &Colour, depth: BitDepth, lum: &Luminance) -> Result<Self, Error> {
+        check(colour.curve, depth)?;
+        let encoder = Encoder::Nits {
+            curve: colour.curve,
+            lum: *lum,
+            luma: colour.primaries.luminance(),
+        };
+        Ok(Self::of(encoder, depth, colour.range))
+    }
+
+    /// HLG scene light to code: `quantize(Curve::Hlg.encode(E))`, what
+    /// follows the inverse OOTF.
+    pub(crate) fn hlg_scene(depth: BitDepth, range: Range) -> Self {
+        Self::of(Encoder::HlgScene, depth, range)
+    }
+
+    /// Light before tone mapping (after the gamut) to code: `eetf`, then
+    /// clipped to `floor..=peak`, then encoded, as the reference does each
+    /// component. Monotone (the EETF is where the light paths take it),
+    /// so thresholds hold; a `pow` or two dearer per evaluation to build.
+    ///
+    /// # Errors
+    ///
+    /// As [`DecodeTable::new`].
+    pub(crate) fn mapped(
+        colour: &Colour,
+        depth: BitDepth,
+        lum: &Luminance,
+        eetf: Eetf,
+        (floor, peak): (f64, f64),
+    ) -> Result<Self, Error> {
+        check(colour.curve, depth)?;
+        let encoder = Encoder::Mapped {
+            curve: colour.curve,
+            lum: *lum,
+            luma: colour.primaries.luminance(),
+            eetf,
+            peak,
+            floor,
+        };
+        Ok(Self::of(encoder, depth, colour.range))
+    }
+
+    fn of(encoder: Encoder, depth: BitDepth, range: Range) -> Self {
+        let (scale, offset) = quant_affine(depth, range, Signal::Luma);
+        // The code before rounding.
+        let q = |l: f64| scale * encoder.signal(l) + offset;
+        let max = depth.max();
+        let (mut lo, mut hi) = (
+            Vec::with_capacity(usize::from(max) + 1),
+            Vec::with_capacity(usize::from(max) + 1),
+        );
+        lo.push(f64::NEG_INFINITY);
+        hi.push(f64::NEG_INFINITY);
+        // Boundaries rise with k: each search starts below the last, and
+        // gallops by about the last's distance.
+        let (mut from_lo, mut from_hi) = (key(-f64::MAX), key(-f64::MAX));
+        let (mut step, mut width) = (1_i64 << 40, 1_i64 << 12);
+        for k in 1..=max {
+            let edge = f64::from(k) - 0.5;
+            let (l, f) = least(&q, edge - MARGIN, from_lo, step);
+            let (h, g) = least(&q, edge + MARGIN, from_hi.max(f), width);
+            if from_lo > key(-f64::MAX) && l.is_finite() && h.is_finite() {
+                step = f.saturating_sub(from_lo).max(1);
+                width = g.saturating_sub(f).max(1);
+            }
+            (from_lo, from_hi) = (f, g);
+            lo.push(l);
+            hi.push(h);
+        }
+        let positive: Vec<f64> = hi
+            .iter()
+            .copied()
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .collect();
+        let (first, cubics) = match (positive.first(), positive.last()) {
+            (Some(&a), Some(&b)) => {
+                let (e0, e1) = (libm::ilogb(a), libm::ilogb(b));
+                (e0, (e0..=e1).map(|e| Cubic::fit(e, q)).collect())
+            }
+            _ => (0, Vec::new()),
+        };
+        Self {
+            lo,
+            hi,
+            max,
+            first,
+            cubics,
+            encoder,
+            range,
+            depth,
+        }
+    }
+
+    /// The reference's code, computed.
+    fn reference(&self, l: f64) -> u16 {
+        quant::quantize(self.encoder.signal(l), self.depth, self.range, Signal::Luma)
+    }
+
+    /// The code of display light `l`.
+    #[must_use]
+    #[inline]
+    pub fn code(&self, l: f64) -> u16 {
+        // NaN and infinities are the reference's to answer (PQ makes NaN
+        // of infinity): never from the pipeline, which clips to the peak.
+        if !l.is_finite() {
+            return self.reference(l);
+        }
+        self.decided(l).unwrap_or_else(|| self.reference(l))
+    }
+
+    /// The code of `l` where the table decides it: `None` inside a window
+    /// (and for NaN or infinities). Where two inputs get the same code,
+    /// every input between them has it too.
+    #[must_use]
+    #[inline]
+    pub fn decided(&self, l: f64) -> Option<u16> {
+        if !l.is_finite() {
+            return None;
+        }
+        let mut c = self.guess(l);
+        loop {
+            let i = usize::from(c);
+            if c > 0 && l < self.hi[i] {
+                if l >= self.lo[i] {
+                    return None;
+                }
+                c -= 1;
+            } else if c < self.max && l >= self.lo[i + 1] {
+                if l < self.hi[i + 1] {
+                    return None;
+                }
+                c += 1;
+            } else {
+                return Some(c);
+            }
+        }
+    }
+
+    /// The code of every input in `[lo, hi]`, where the table decides
+    /// `lo`'s and `hi` lies before the next code's window: then it decides
+    /// `hi`'s alike. One search.
+    #[must_use]
+    #[inline]
+    pub fn decided_span(&self, lo: f64, hi: f64) -> Option<u16> {
+        let c = self.decided(lo)?;
+        (lo <= hi && hi.is_finite() && (c == self.max || hi < self.lo[usize::from(c) + 1]))
+            .then_some(c)
+    }
+
+    /// A code near `l`'s: the octave's cubic, else a binary search.
+    #[inline]
+    fn guess(&self, l: f64) -> u16 {
+        if l >= f64::MIN_POSITIVE {
+            // Exponent and mantissa from the bits: `l = 2^e (1 + u)` for a
+            // normal `l`, exactly.
+            let bits = l.to_bits();
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap,
+                reason = "11 bits"
+            )]
+            let e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+            if let Some(cubic) = usize::try_from(e - self.first)
+                .ok()
+                .and_then(|i| self.cubics.get(i))
+            {
+                let u = f64::from_bits((bits & ((1 << 52) - 1)) | (1023 << 52)) - 1.0;
+                // Rounded by truncation (positive), without a call: a
+                // guess only.
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clipped to 0..=max"
+                )]
+                let c = (cubic.eval(u) + 0.5).max(0.0).min(f64::from(self.max)) as u16;
+                return c;
+            }
+        }
+        // Outside the octaves: black (or below) and clipped highlights
+        // first, else count the boundaries below.
+        if l < self.hi[1] {
+            return 0;
+        }
+        if l >= self.hi[usize::from(self.max)] {
+            return self.max;
+        }
+        let n = self.hi[1..].partition_point(|&t| t <= l);
+        u16::try_from(n).unwrap_or(self.max)
+    }
+
+    /// Every window edge (finite), for tests.
+    #[cfg(test)]
+    pub(crate) fn edges(&self) -> impl Iterator<Item = f64> + '_ {
+        self.lo
+            .iter()
+            .chain(&self.hi)
+            .copied()
+            .filter(|t| t.is_finite())
+    }
+}

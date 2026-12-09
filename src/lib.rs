@@ -16,16 +16,16 @@
 //! | code points | [`cicp`] | H.273 / ISO/IEC 23091-2 |
 //! | primaries, XYZ, gamut, white adaptation | [`primaries`] | H.273 Table 2, BT.2087, Bradford |
 //! | transfer functions | [`transfer`] | H.273 Table 3, BT.709, IEC 61966-2-1/-2-4, BT.1361, ST 2084, BT.2100, ST 428 |
-//! | YCbCr, YCgCo, CL, ICtCp | [`matrix`] | H.273 matrix equations, BT.2020, BT.2100 |
-//! | bit depth 8..=16, limited and full range | [`quant`] | H.273 equations 20 to 31 |
+//! | YCbCr, YCgCo, YCgCo-R, CL, ICtCp, YDzDx, IPT-C2 | [`matrix`] | H.273 matrix equations, BT.2020, BT.2100, ST 2085 |
+//! | bit depth 8..=16, limited and full range | [`quant`] | H.273 equations 27 to 38 |
 //! | 4:4:4, 4:2:2, 4:2:0, 4:4:0, chroma location | [`chroma`] | H.273 `ChromaSampleLocType`, AV1 |
 //! | memory layouts | [`layout`] | P010 and friends, v210, Y410, AYUV, RGB10A2, FP16 |
 //! | display light, HLG OOTF, tone mapping | [`hdr`] | BT.2100, BT.2390, BT.2408 |
-//! | HDR10, HDR10+, HLG, Dolby Vision and their metadata | [`hdr::formats`] | ST 2086, CTA-861.3, ST 2094-40, Dolby Vision configuration record |
+//! | HDR10, HDR10+, HLG, HDR Vivid, SL-HDR, Dolby Vision and their metadata | [`hdr::formats`] | ST 2086, CTA-861.3, ST 2094-40, CTA-861-H Annex S, ATSC A/341, T/UWA 005, ETSI TS 103 433, Dolby Vision configuration record |
 //! | SDR to HDR and back, gamut modes, EDID colour, shader constants (feature `display`) | `hdr::itm`, `primaries::gamut`, `hdr::formats::edid`, `hdr::shader` | BT.2446 Method C, E-EDID 1.4, CTA-861.3, DisplayID 2.0 |
 //! | the whole pipeline | [`convert`] | |
 //! | fixed-point fast paths | [`fast`] | |
-//! | curve and gamut changes through tables, bit for bit | [`fast::light`] | |
+//! | changes of light (curve, gamut, HLG, tone mapping) for RGB and YCbCr, bit for bit | [`fast::light`] | |
 //! | their SIMD kernels (feature `simd`, miraculix) | `simd` | |
 //!
 //! ```
@@ -76,7 +76,8 @@ pub use cicp::Cicp;
 pub enum Error {
     /// A field is "unspecified": nothing to compute with.
     Unspecified(&'static str),
-    /// Defined by H.273, without a reference here yet.
+    /// Defined by a standard, but not handled here (a fast path's limits,
+    /// a form without an implementation yet).
     Unsupported(&'static str),
     /// A combination the standards don't define.
     Invalid(&'static str),
@@ -96,7 +97,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unspecified(what) => write!(f, "{what} unspecified"),
-            Self::Unsupported(what) => write!(f, "{what}: no reference implementation yet"),
+            Self::Unsupported(what) => write!(f, "{what}: not supported here"),
             Self::Invalid(what) => f.write_str(what),
             Self::BitDepth(bits) => write!(f, "bit depth {bits}: 8 to 16 only"),
             Self::Size => f.write_str("plane or buffer size doesn't fit the image"),

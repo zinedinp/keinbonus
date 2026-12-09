@@ -1,9 +1,9 @@
 [package]
 name = "keinbonus"
-version = "0.1.3"
+version = "0.2.0"
 authors = ["Zinedin Polic"]
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 description = "Colour ground truth: CICP (H.273) colour spaces, transfer functions, YCbCr matrices, bit depths, chroma subsampling, pixel layouts and HDR"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -34,7 +34,7 @@ many_single_char_names = "allow"
 
 # Only the architectures with kernels in `src/simd/` use it.
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
-miraculix = { version = "0.7.1", optional = true, default-features = false }
+miraculix = { version = "^0.8.4", optional = true, default-features = false }
 
 [[example]]
 name = "throughput"

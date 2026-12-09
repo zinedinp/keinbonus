@@ -59,3 +59,7 @@ pub(super) fn up_h(t: Token, _: &[u16], _: &UpPlan, _: &mut [i32]) {
 pub(super) fn down_h(t: Token, _: &[i32], _: &DownPlan, _: u32, _: u16, _: &mut [u16]) {
     match t {}
 }
+
+pub(super) fn peak(t: Token, _: &[u16]) -> u16 {
+    match t {}
+}

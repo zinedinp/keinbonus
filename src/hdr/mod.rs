@@ -1,6 +1,7 @@
 //! HDR processing: signals as absolute display light (cd/m², "nits"), the
 //! HLG OOTF, and BT.2390 tone mapping. The HDR formats themselves (HDR10
-//! and its static metadata, HDR10+, HLG, Dolby Vision) are in [`formats`].
+//! and its static metadata, HDR10+, HLG, HDR Vivid, SL-HDR, Dolby Vision)
+//! are in [`formats`].
 //!
 //! # Display light
 //!

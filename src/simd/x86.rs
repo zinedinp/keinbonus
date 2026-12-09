@@ -1,17 +1,23 @@
-//! x86 and x86-64: AVX2 (`vpmulld`, `vpsravd`, ...), through miraculix's
+//! x86 and x86-64: AVX2 (`vpmulld`, `vpsrad`, ...), through miraculix's
 //! tokens and `avx2_fn!`, which compiles each kernel as one
 //! `target_feature` function.
 //!
 //! - The matrix 8 pixels at a time, the vertical chroma passes 8 columns
 //!   at a time: explicit AVX2.
-//! - The horizontal chroma passes and the conversions to and from codes:
-//!   the scalar row loops of [`fast`](crate::fast), compiled here with AVX2
-//!   enabled (the same code, so the same results).
+//! - Codes to `i32` 8 at a time (`vpmovzxwd`), and back 16 at a time:
+//!   `vpminsd` to `max`, then `vpackusdw`, whose saturation is the clamp
+//!   at 0, and `vpermq` for the order; horizontal factor 1 (4:4:0, 4:4:4)
+//!   the same way, without its taps.
+//! - The other horizontal chroma passes and the largest code
+//!   ([`Image::check`](crate::image::Image::check)): the scalar row loops
+//!   of [`fast`], compiled here with AVX2 enabled (the same
+//!   code, so the same results; the largest code `vpmaxuw`).
 
 #![allow(
     clippy::too_many_arguments,
     reason = "planes and their geometry, one target_feature function each"
 )]
+#![allow(clippy::inline_always, reason = "inside the target_feature kernels")]
 
 use miraculix::x86::ops::avx::avx2::Avx2;
 
@@ -32,12 +38,25 @@ pub(super) fn detect() -> Option<Token> {
 }
 
 /// Eight lanes from `s[i..]`.
-#[allow(clippy::inline_always, reason = "inside the target_feature kernels")]
 #[inline(always)]
 fn load(s: &[i32], i: usize) -> [i32; 8] {
     let mut v = [0; 8];
     v.copy_from_slice(&s[i..i + 8]);
     v
+}
+
+/// Sixteen values clamped to `0..=max` as codes: `vpminsd`, then
+/// `vpackusdw` (its saturation clamps at 0) and `vpermq`.
+#[inline(always)]
+fn narrow16(t: Avx2, v: [[i32; 8]; 2], max: [i32; 8]) -> [u16; 16] {
+    t.packus_i32x8x2_to_u16x16(t.min_i32x8(v[0], max), t.min_i32x8(v[1], max))
+}
+
+/// The halves of `s`.
+#[inline(always)]
+fn halves(s: &[i32; 16]) -> [[i32; 8]; 2] {
+    let (lo, hi) = s.split_at(8);
+    [load(lo, 0), load(hi, 0)]
 }
 
 miraculix::avx2_fn! {
@@ -53,8 +72,7 @@ miraculix::avx2_fn! {
             j += 1;
         }
         let sum = t.add_i32x8(high, t.sra_i32x8::<LOW>(low));
-        #[allow(clippy::cast_possible_wrap, reason = "shifts are below 32")]
-        let v = t.srav_i32x8(sum, [k.shift[r] as i32; 8]);
+        let v = t.sra_count_i32x8(sum, k.shift[r]);
         t.max_i32x8(t.min_i32x8(v, [k.max[r]; 8]), [k.min[r]; 8])
     }
 }
@@ -117,28 +135,73 @@ miraculix::avx2_fn! {
 
 miraculix::avx2_fn! {
     pub(super) fn widen(t: Avx2, src: &[u16], shift: u32, out: &mut [i32]) {
-        let _ = t;
-        fast::widen_row(src, shift, out);
+        let n = out.len().min(src.len());
+        let (src, rest) = src[..n].as_chunks::<8>();
+        let (out, out_rest) = out[..n].as_chunks_mut::<8>();
+        for (s, o) in src.iter().zip(out) {
+            *o = t.sll_i32x8(t.cvtepu16_i32x8(*s), shift);
+        }
+        fast::widen_row(rest, shift, out_rest);
     }
 }
 
 miraculix::avx2_fn! {
     pub(super) fn narrow(t: Avx2, src: &[i32], max: u16, out: &mut [u16]) {
-        let _ = t;
-        fast::narrow_row(src, max, out);
+        let n = out.len().min(src.len());
+        let (src, rest) = src[..n].as_chunks::<16>();
+        let (out, out_rest) = out[..n].as_chunks_mut::<16>();
+        let vmax = [i32::from(max); 8];
+        for (s, o) in src.iter().zip(out) {
+            *o = narrow16(t, halves(s), vmax);
+        }
+        fast::narrow_row(rest, max, out_rest);
     }
 }
 
 miraculix::avx2_fn! {
     pub(super) fn up_h(t: Avx2, src: &[u16], plan: &UpPlan, out: &mut [i32]) {
-        let _ = t;
-        fast::up_h_row(src, plan, out);
+        if plan.unit {
+            widen(t, src, 2, out);
+        } else {
+            fast::up_h_row(src, plan, out);
+        }
+    }
+}
+
+miraculix::avx2_fn! {
+    /// [`fast::down_unit_row`] 16 outputs at a time.
+    #[inline(always)]
+    fn unit_down(t: Avx2, src: &[i32], frac: u32, max: u16, out: &mut [u16]) {
+        let n = out.len().min(src.len());
+        let (src, rest) = src[..n].as_chunks::<16>();
+        let (out, out_rest) = out[..n].as_chunks_mut::<16>();
+        let shift = frac + 4;
+        let half = [1 << (shift - 1); 8];
+        let vmax = [i32::from(max); 8];
+        // `4 v` as `v << 2`: the same bits, wrapping included.
+        let down = |v| t.sra_count_i32x8(t.add_i32x8(half, t.shl_i32x8::<2>(v)), shift);
+        for (s, o) in src.iter().zip(out) {
+            let [lo, hi] = halves(s);
+            *o = narrow16(t, [down(lo), down(hi)], vmax);
+        }
+        fast::down_unit_row(rest, frac, max, out_rest);
     }
 }
 
 miraculix::avx2_fn! {
     pub(super) fn down_h(t: Avx2, src: &[i32], plan: &DownPlan, frac: u32, max: u16, out: &mut [u16]) {
+        if plan.unit {
+            unit_down(t, src, frac, max, out);
+        } else {
+            fast::down_h_row(src, plan, frac, max, out);
+        }
+    }
+}
+
+miraculix::avx2_fn! {
+    /// The largest code: the fold `vpmaxuw` 16 codes at a time.
+    pub(super) fn peak(t: Avx2, codes: &[u16]) -> u16 {
         let _ = t;
-        fast::down_h_row(src, plan, frac, max, out);
+        codes.iter().fold(0, |m, &c| m.max(c))
     }
 }
