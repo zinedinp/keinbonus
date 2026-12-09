@@ -3,15 +3,18 @@
 
 use alloc::vec::Vec;
 
-use crate::hdr::{self, Eetf, Luminance};
+use crate::hdr::{Eetf, Luminance};
+use crate::math;
 use crate::quant::{self, BitDepth, Range, Signal};
-use crate::transfer::Curve;
+use crate::transfer::{Curve, PQ_C1, PQ_C2, PQ_C3, PQ_M1};
 use crate::{Colour, Error};
 
 use super::super::{MAX_BITS, quant_affine};
+use super::one::{Component, Tone};
 
 /// Code to display light (cd/m²) for one curve, range and depth: the
-/// reference's [`hdr::to_nits`] of each dequantized code.
+/// reference's [`hdr::to_nits`](crate::hdr::to_nits) of each
+/// dequantized code.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodeTable {
     nits: Vec<f64>,
@@ -24,10 +27,8 @@ impl DecodeTable {
     /// depth above [`MAX_BITS`].
     pub fn new(colour: &Colour, depth: BitDepth, lum: &Luminance) -> Result<Self, Error> {
         check(colour.curve, depth)?;
-        let luma = colour.primaries.luminance();
-        Ok(Self::of(depth, colour.range, |e| {
-            hdr::to_nits(colour.curve, [e; 3], lum, luma)[0]
-        }))
+        let c = Component::new(colour.curve, lum, colour.primaries.luminance());
+        Ok(Self::of(depth, colour.range, |e| c.nits(e)))
     }
 
     /// HLG codes to scene light, `Curve::Hlg.decode` of each code: what
@@ -130,19 +131,16 @@ impl Cubic {
 
 /// How far from a rounding boundary (in codes) the tables decide: closer,
 /// the reference itself does. Far above the reference's own rounding noise
-/// (libm's `pow` is within an ulp, about 1e-13 of a code), so outside
-/// these windows its result can't differ from the side the table sees.
+/// (libm's `pow` is within an ulp; through PQ's own steps, at most 2.1e-10
+/// of a 12-bit code to first order), so outside these windows its result
+/// can't differ from the side the table sees.
 pub const MARGIN: f64 = 1e-9;
 
 /// The signal an [`EncodeTable`] quantizes, from its input.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Encoder {
     /// Display light through `hdr::from_nits`.
-    Nits {
-        curve: Curve,
-        lum: Luminance,
-        luma: [f64; 3],
-    },
+    Nits(Component),
     /// HLG scene light through the OETF (after the inverse OOTF).
     HlgScene,
     /// Light before tone mapping through the EETF, the clipping and
@@ -151,31 +149,39 @@ enum Encoder {
     ///
     /// [`Converter::light_of_nits`]: crate::convert::Converter::light_of_nits
     Mapped {
-        curve: Curve,
-        lum: Luminance,
-        luma: [f64; 3],
-        eetf: Eetf,
+        component: Component,
+        tone: Tone,
         peak: f64,
         floor: f64,
     },
 }
 
 impl Encoder {
+    /// What [`signal`](Self::signal) depends on alone, where it is a
+    /// staircase: through the EETF, the PQ encoding's ratio `(c1 + c2 y) /
+    /// (1 + c3 y)` before its power (`m2`, near 79, makes each of its ulps
+    /// a stair hundreds of keys of light wide). Only a proposal (see
+    /// [`least`]).
+    fn stair(&self, x: f64) -> Option<f64> {
+        match self {
+            Self::Mapped { .. } => {
+                let y = math::pow((x / 10_000.0).max(0.0), PQ_M1);
+                Some((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y))
+            }
+            _ => None,
+        }
+    }
+
     fn signal(&self, x: f64) -> f64 {
         match *self {
-            Self::Nits { curve, lum, luma } => hdr::from_nits(curve, [x; 3], &lum, luma)[0],
+            Self::Nits(c) => c.signal(x),
             Self::HlgScene => Curve::Hlg.encode(x),
             Self::Mapped {
-                curve,
-                lum,
-                luma,
-                eetf,
+                component,
+                tone,
                 peak,
                 floor,
-            } => {
-                let l = eetf.apply_nits([x; 3])[0].min(peak).max(floor);
-                hdr::from_nits(curve, [l; 3], &lum, luma)[0]
-            }
+            } => component.signal(tone.apply(x).min(peak).max(floor)),
         }
     }
 }
@@ -206,30 +212,49 @@ pub struct EncodeTable {
     depth: BitDepth,
 }
 
+/// A key and `q`'s value there.
+type Probe = (i64, f64);
+
 /// The least `f64` with `q(x) >= target` (`q` rising, NaN below), or an
-/// infinity, searched from key `from` up; and the key below it. Where the
-/// reference wobbles near `target`, any `f64` where the comparison turns
-/// (its key's predecessor below, it above): what the windows allow for.
+/// infinity, searched from `from` (a key and its value) up, `qmax` being
+/// `q(f64::MAX)`; and the probe below it. Where the reference wobbles near
+/// `target`, any `f64` where the comparison turns (its key's predecessor
+/// below, it above): what the windows allow for.
 ///
 /// The keys rise with the `f64`s, so a search over them is a bisection's:
 /// here first galloping from `from` by `hint` keys (the last search's
-/// distance), then the secant in keys (smooth curves are near linear
+/// distance), then a quarter past where the last two probes' secant meets
+/// the target; then the secant in keys (smooth curves are near linear
 /// there), each step a bisection where the last didn't halve the bracket.
-/// About a dozen evaluations where bisection takes 64.
-fn least(q: &impl Fn(f64) -> f64, target: f64, from: i64, hint: i64) -> (f64, i64) {
+///
+/// Where `q` is a staircase of roundings (it depends on the input only
+/// through an intermediate value, `stair`, which holds still for hundreds
+/// of keys), the secant finds the stair and bisection its edge, a dozen
+/// evaluations of `q`. There the edge is found by bisection on `stair`
+/// (cheaper), then `q` is evaluated on both sides of it: a turn is a turn,
+/// whatever proposed it (else the search goes on from the bracket).
+fn least(
+    q: &impl Fn(f64) -> f64,
+    stair: &impl Fn(f64) -> Option<f64>,
+    target: f64,
+    from: Probe,
+    qmax: f64,
+    hint: i64,
+) -> (f64, Probe) {
     let above = |v: f64| v >= target;
     let max = key(f64::MAX);
-    let (mut lo, mut ql) = (from, q(unkey(from)));
+    let (mut lo, mut ql) = from;
     if above(ql) {
-        return (f64::NEG_INFINITY, lo);
+        return (f64::NEG_INFINITY, (lo, ql));
     }
-    let qmax = q(f64::MAX);
     if !above(qmax) {
-        return (f64::INFINITY, lo);
+        return (f64::INFINITY, (lo, ql));
     }
-    // An upper end: gallop.
+    // An upper end: gallop, by the hint, then past where the last two
+    // probes' secant meets the target (a quarter more), or by fours.
     let (mut hi, mut qh) = (max, qmax);
     let mut step = i128::from(hint.max(1));
+    let mut guesses = 3;
     loop {
         let k = i128::from(lo) + step;
         if k >= i128::from(hi) {
@@ -241,13 +266,56 @@ fn least(q: &impl Fn(f64) -> f64, target: f64, from: i64, hint: i64) -> (f64, i6
             (hi, qh) = (k, v);
             break;
         }
+        #[allow(clippy::cast_precision_loss, reason = "a distance, rounded")]
+        let need = (target - v) / (v - ql) * step as f64;
+        step = if guesses > 0 && need.is_finite() && need > 0.0 && need < 1e18 {
+            guesses -= 1;
+            #[allow(clippy::cast_possible_truncation, reason = "below 2^60")]
+            let s = (1.25 * need) as i128 + 64;
+            s
+        } else {
+            step * 4
+        };
         (lo, ql) = (k, v);
-        step *= 4;
     }
-    // Then the secant, or halves.
-    let mut halve = false;
+    // Then the secant, or halves; where the secant stalls, stairs.
+    let (mut halve, mut stairs, mut near, mut n) = (false, 12, None, 1);
     while i128::from(hi) - i128::from(lo) > 1 {
         let width = i128::from(hi) - i128::from(lo);
+        if let Some(near_hi) = near.filter(|_| halve && stairs > 0) {
+            stairs -= 1;
+            // The start of the stair `n - 1` below `hi`'s, or past the one
+            // `n - 1` above `lo`'s, whichever end the secant put the
+            // target next to; `n` grows by fours while short, shrinks
+            // past it.
+            if let Some(m) = edge(stair, lo, hi, near_hi, n) {
+                if m < hi {
+                    let v = q(unkey(m));
+                    if above(v) == near_hi {
+                        n *= 2;
+                    } else {
+                        n = (n / 2).max(1);
+                    }
+                    if !above(v) {
+                        (lo, ql) = (m, v);
+                        continue;
+                    }
+                    (hi, qh) = (m, v);
+                }
+                // The key below the edge.
+                let below = hi - 1;
+                if below > lo {
+                    let u = q(unkey(below));
+                    if above(u) {
+                        (hi, qh) = (below, u);
+                    } else {
+                        (lo, ql) = (below, u);
+                    }
+                }
+                continue;
+            }
+            stairs = 0;
+        }
         let mut mid = i128::from(lo) + width / 2;
         if !halve && ql.is_finite() && qh.is_finite() && qh > ql {
             #[allow(clippy::cast_precision_loss, reason = "a position, rounded")]
@@ -255,6 +323,8 @@ fn least(q: &impl Fn(f64) -> f64, target: f64, from: i64, hint: i64) -> (f64, i6
             if at.is_finite() {
                 #[allow(clippy::cast_possible_truncation, reason = "clamped next")]
                 let at = at as i128;
+                // Within a few stairs of an end.
+                near = (at.min(width - at) <= 4096).then_some(2 * at > width);
                 mid = i128::from(lo) + at.clamp(1, width - 1);
             }
         }
@@ -267,11 +337,49 @@ fn least(q: &impl Fn(f64) -> f64, target: f64, from: i64, hint: i64) -> (f64, i6
         }
         halve = !halve && 2 * (i128::from(hi) - i128::from(lo)) > width;
     }
-    (unkey(hi), lo)
+    (unkey(hi), (lo, ql))
+}
+
+/// The least key in `(lo, hi]` on the stair `n - 1` below `hi`'s (`stair`
+/// at least that) with `start`, else past the one `n - 1` above `lo`'s
+/// (`stair` above that), by bisection; `None` without stairs, or where
+/// the ends don't differ so.
+fn edge(stair: &impl Fn(f64) -> Option<f64>, lo: i64, hi: i64, start: bool, n: i64) -> Option<i64> {
+    let (a, b) = (stair(unkey(lo))?, stair(unkey(hi))?);
+    // NaN too.
+    #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "NaN fails it too")]
+    if !(a < b) {
+        return None;
+    }
+    // `n - 1` ulps from the end, within the ends.
+    let t = if start {
+        unkey(key(b).saturating_sub(n - 1)).max(a)
+    } else {
+        unkey(key(a).saturating_add(n - 1)).min(b)
+    };
+    let past = |k: i64| stair(unkey(k)).is_some_and(|v| if start { v >= t } else { v > t });
+    if !past(hi) {
+        return None;
+    }
+    let (mut a, mut b) = (lo, hi);
+    while b - a > 1 {
+        let m = a + (b - a) / 2;
+        if past(m) {
+            b = m;
+        } else {
+            a = m;
+        }
+    }
+    Some(b)
+}
+
+/// The later of two probes.
+fn max_key(a: Probe, b: Probe) -> Probe {
+    if b.0 > a.0 { b } else { a }
 }
 
 impl EncodeTable {
-    /// Two searches per code, a dozen or two evaluations of the reference
+    /// Two searches per code, under a dozen evaluations of the reference
     /// each (milliseconds), so build it once per format.
     ///
     /// # Errors
@@ -279,11 +387,11 @@ impl EncodeTable {
     /// As [`DecodeTable::new`].
     pub fn new(colour: &Colour, depth: BitDepth, lum: &Luminance) -> Result<Self, Error> {
         check(colour.curve, depth)?;
-        let encoder = Encoder::Nits {
-            curve: colour.curve,
-            lum: *lum,
-            luma: colour.primaries.luminance(),
-        };
+        let encoder = Encoder::Nits(Component::new(
+            colour.curve,
+            lum,
+            colour.primaries.luminance(),
+        ));
         Ok(Self::of(encoder, depth, colour.range))
     }
 
@@ -296,7 +404,8 @@ impl EncodeTable {
     /// Light before tone mapping (after the gamut) to code: `eetf`, then
     /// clipped to `floor..=peak`, then encoded, as the reference does each
     /// component. Monotone (the EETF is where the light paths take it),
-    /// so thresholds hold; a `pow` or two dearer per evaluation to build.
+    /// so thresholds hold; four `pow`s dearer per evaluation to build, the
+    /// searches' ends found on the PQ encoding's stairs (see [`least`]).
     ///
     /// # Errors
     ///
@@ -310,10 +419,8 @@ impl EncodeTable {
     ) -> Result<Self, Error> {
         check(colour.curve, depth)?;
         let encoder = Encoder::Mapped {
-            curve: colour.curve,
-            lum: *lum,
-            luma: colour.primaries.luminance(),
-            eetf,
+            component: Component::new(colour.curve, lum, colour.primaries.luminance()),
+            tone: Tone::new(eetf),
             peak,
             floor,
         };
@@ -324,6 +431,7 @@ impl EncodeTable {
         let (scale, offset) = quant_affine(depth, range, Signal::Luma);
         // The code before rounding.
         let q = |l: f64| scale * encoder.signal(l) + offset;
+        let stair = |l: f64| encoder.stair(l);
         let max = depth.max();
         let (mut lo, mut hi) = (
             Vec::with_capacity(usize::from(max) + 1),
@@ -333,15 +441,17 @@ impl EncodeTable {
         hi.push(f64::NEG_INFINITY);
         // Boundaries rise with k: each search starts below the last, and
         // gallops by about the last's distance.
-        let (mut from_lo, mut from_hi) = (key(-f64::MAX), key(-f64::MAX));
+        let start = (key(-f64::MAX), q(-f64::MAX));
+        let qmax = q(f64::MAX);
+        let (mut from_lo, mut from_hi) = (start, start);
         let (mut step, mut width) = (1_i64 << 40, 1_i64 << 12);
         for k in 1..=max {
             let edge = f64::from(k) - 0.5;
-            let (l, f) = least(&q, edge - MARGIN, from_lo, step);
-            let (h, g) = least(&q, edge + MARGIN, from_hi.max(f), width);
-            if from_lo > key(-f64::MAX) && l.is_finite() && h.is_finite() {
-                step = f.saturating_sub(from_lo).max(1);
-                width = g.saturating_sub(f).max(1);
+            let (l, f) = least(&q, &stair, edge - MARGIN, from_lo, qmax, step);
+            let (h, g) = least(&q, &stair, edge + MARGIN, max_key(from_hi, f), qmax, width);
+            if from_lo.0 > start.0 && l.is_finite() && h.is_finite() {
+                step = f.0.saturating_sub(from_lo.0).max(1);
+                width = g.0.saturating_sub(f.0).max(1);
             }
             (from_lo, from_hi) = (f, g);
             lo.push(l);

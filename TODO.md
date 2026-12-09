@@ -5,7 +5,6 @@ reference (tables), or says by how much it isn't.
 
 ## SIMD
 
-- Light-table gathers (AVX2 `vgatherdpd`, AVX-512).
 - RVV `peak`, widen/narrow and factor-1 passes use local inline asm
   until miraculix has the methods (its `TODO.md`); then switch.
 - Clamped row edges (at most 3 outputs per end) are scalar: only worth
@@ -13,12 +12,14 @@ reference (tables), or says by how much it isn't.
 
 ## Light paths (`fast::light`)
 
-- Tone mapping into YCbCr or HLG: 100 to 145 ns per pixel; below the
-  knee the EETF is a PQ round trip, a certified bound would skip it.
-- PQ decode bounds (1.3e-5 relative): tangent bounds would halve them.
-- 12-bit composite tables take about 120 ms to build.
-- `REL` (curves within 2^-40), `SLACK` (spline) and `MARGIN` are
-  tested, not proven.
+- Tone mapping above the knee (into YCbCr or HLG): two lookups and two
+  spline evaluations per channel, 83 to 125 ns per pixel; the next
+  lever is batching across pixels (branchless), not gathers.
+- Tone-mapped pipelines build in about 12 ms: share the PQ decode
+  bracket with a PQ source's decoder; skip the EETF's `pow(1 - e2, 4)`
+  when `min == 0` (needs a bit-exact rewrite of `apply_pq`).
+- `REL` is argued for PQ only (libm `pow` within 1 ulp); other curves,
+  `MARGIN` for EETF tables and `SLACK` are tested, not argued.
 
 ## HDR formats (`hdr::formats`)
 

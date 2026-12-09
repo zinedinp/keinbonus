@@ -343,7 +343,7 @@ fn brackets_hold_the_reference() {
                     if let Some((lo, hi)) = table.point(x) {
                         assert!(lo <= want && want <= hi, "{t:?} {x:e}: point");
                     }
-                    if table.eval == Eval::ToSignal(curve, lum, luma) {
+                    if matches!(table.eval, Eval::ToSignal(..)) {
                         let (a, b) = (x - 1e-6 * x.abs(), x + 1e-6 * x.abs());
                         if let Some((lo, hi)) = table.span(a, b) {
                             for y in [a, x, b] {
@@ -1331,4 +1331,163 @@ fn tone_mapping_is_the_reference_bit_for_bit() {
             same(&p, &ramp, from, to, &options);
         }
     }
+}
+
+/// Below the knee the EETF is the light within [`ToneBounds`]'s round
+/// trip bound: every light on a dense log sweep (and its neighbours) is
+/// held, and the bound's use is reported (the worst observed error over
+/// the bound).
+#[test]
+fn round_trip_bounds_hold_below_the_knee() {
+    for (sb, sp, tp) in eetfs() {
+        let tone = ToneBounds::new(sb, sp, tp).unwrap();
+        let eetf = Eetf::new(sb, sp, 0.0, tp);
+        let f = |x: f64| eetf.apply_nits([x; 3])[0];
+        let (mut held, mut worst, mut use_of) = (0, 0.0_f64, 0.0_f64);
+        let n = if cfg!(debug_assertions) {
+            20_000
+        } else {
+            400_000
+        };
+        for i in 0..n {
+            let x = libm::exp2(-20.0 + 36.0 * f64::from(i) / f64::from(n));
+            for y in [x, x.next_up(), x * (1.0 + 1e-9)] {
+                let Some(((lo, hi), k)) = tone.near(y) else {
+                    continue;
+                };
+                let v = f(y);
+                assert!(
+                    lo <= v && v <= hi,
+                    "{sb} {sp} {tp}: {y:e}: {v:e} not in {lo:e}..{hi:e}"
+                );
+                let err = (v - y).abs() / y;
+                (held, worst, use_of) = (held + 1, worst.max(err), use_of.max(err / k));
+            }
+        }
+        eprintln!("{sb} {sp} {tp}: {held} held, worst {worst:e}, {use_of:e} of the bound");
+        // Into a dimmer target from a black source, the round trip covers
+        // the light below the knee; with a source black, nothing.
+        assert_eq!(held > 0, sb == 0.0 || tp >= sp, "{sb} {sp} {tp}");
+    }
+}
+
+/// The one-component forms the tables are built from give the
+/// reference's bits on every curve, away from their probes too.
+#[test]
+fn one_component_forms_are_the_references() {
+    let curves = [
+        T::Pq,
+        T::Srgb,
+        T::Bt709,
+        T::Gamma22,
+        T::Gamma28,
+        T::Linear,
+        T::Log100,
+        T::Log316,
+        T::Iec61966_2_4,
+        T::Bt1361,
+        T::Smpte240,
+        T::Smpte428,
+    ];
+    let lum = Luminance {
+        sdr_white: 100.0,
+        hlg_peak: 400.0,
+        pq_peak: 1000.0,
+    };
+    let mut s = 5u64;
+    let xs: Vec<f64> = (0..20_000)
+        .map(|_| {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            #[allow(clippy::cast_precision_loss, reason = "a random fraction")]
+            let u = (s >> 11) as f64 / (1u64 << 53) as f64;
+            libm::exp10(-8.0 + 13.0 * u) * if s & 1 == 0 { 1.0 } else { -1.0 }
+        })
+        .collect();
+    let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+    for t in curves {
+        let colour = rgb(P::Bt2020, t, true, 10).cicp.resolve().unwrap();
+        let luma = colour.primaries.luminance();
+        let c = Component::new(colour.curve, &lum, luma);
+        for &x in &xs {
+            let v = x.abs().min(1.5).copysign(x);
+            assert!(same(
+                c.nits(v),
+                hdr::to_nits(colour.curve, [v; 3], &lum, luma)[0]
+            ));
+            assert!(same(
+                c.signal(x),
+                hdr::from_nits(colour.curve, [x; 3], &lum, luma)[0]
+            ));
+        }
+    }
+    for (sb, sp, tp) in eetfs() {
+        let eetf = Eetf::new(sb, sp, 0.0, tp);
+        let tone = one::Tone::new(eetf);
+        for &x in &xs {
+            assert!(same(tone.apply(x), eetf.apply_nits([x; 3])[0]), "{x:e}");
+        }
+    }
+}
+
+/// The `REL` assumption for PQ, argued rather than tested: a first-order
+/// bound of the reference's rounding, from libm's `pow` within an ulp
+/// (fdlibm's "nearly rounded", `2u` relative with `u = 2^-53`) and every
+/// other operation correctly rounded, through the condition numbers of
+/// its own steps (`c1`, `c2`, `c3`, `m1`, `m2` are exact in binary, `1 /
+/// m1` and `1 / m2` rounded). It holds the allowance the tables and the
+/// round trip take (`REL |f| + REL |f(unit)|`) over the signals codes
+/// reach (to 1.1) and the light the tables cover; the margin is reported,
+/// and what it leaves of [`MARGIN`] for a 12-bit PQ table.
+#[test]
+fn pq_rounding_is_within_rel() {
+    use crate::transfer::{PQ_C1, PQ_C2, PQ_C3, PQ_M1, PQ_M2};
+    let u = libm::exp2(-53.0);
+    let pow_err = 2.0 * u;
+    // The decoding, `10 000 D(v)`.
+    let mut worst_decode = 0.0_f64;
+    for i in 0..=200_000 {
+        let v = 1.1 * f64::from(i) / 200_000.0;
+        let p = libm::pow(v, 1.0 / PQ_M2);
+        let (n, q) = (p - PQ_C1, PQ_C2 - PQ_C3 * p);
+        if n <= 0.0 {
+            continue;
+        }
+        let y = n / q;
+        let e_p = pow_err + libm::log(v).abs() / PQ_M2 * u;
+        let e_y = (p / n + PQ_C3 * p / q) * e_p + PQ_C3 * p / q * u + 3.0 * u;
+        let d = 10_000.0 * libm::pow(y, 1.0 / PQ_M1);
+        // Past 1 % the light is below 1e-80 cd/m², within the absolute
+        // allowance however wrong.
+        if e_y > 0.01 {
+            assert!(d < 1e-60, "{v}");
+            continue;
+        }
+        let e_d = 1.05 * (e_y / PQ_M1 + pow_err + libm::log(y).abs() / PQ_M1 * u) + u;
+        let ratio = e_d * d / (REL * d + REL * 10_000.0);
+        worst_decode = worst_decode.max(ratio);
+    }
+    // The encoding of light `l` (cd/m²), `E(l / 10 000)`.
+    let (mut worst_encode, mut worst_code) = (0.0_f64, 0.0_f64);
+    for i in 0..=200_000 {
+        let l = libm::exp10(-12.0 + 16.5 * f64::from(i) / 200_000.0);
+        let x = l / 10_000.0;
+        let y = libm::pow(x, PQ_M1);
+        let (num, den) = (PQ_C1 + PQ_C2 * y, 1.0 + PQ_C3 * y);
+        let e_y = PQ_M1 * u + pow_err;
+        // `y`'s error moves numerator and denominator alike: their
+        // difference of sensitivities.
+        let kappa = (PQ_C2 * y / num - PQ_C3 * y / den).abs();
+        let e_r = kappa * e_y + (PQ_C2 * y / num + PQ_C3 * y / den) * u + 3.0 * u;
+        let e = libm::pow(num / den, PQ_M2);
+        let e_e = 1.05 * (PQ_M2 * e_r + pow_err);
+        worst_encode = worst_encode.max(e_e * e / (REL * e + REL));
+        worst_code = worst_code.max(4095.0 * e_e * e);
+    }
+    eprintln!(
+        "PQ: decoding within {worst_decode:.3} of its allowance, encoding {worst_encode:.3}; \
+         a 12-bit table's codes within {worst_code:e} (MARGIN / 2 = {:e})",
+        MARGIN / 2.0
+    );
+    assert!(worst_decode < 1.0 && worst_encode < 1.0);
+    assert!(worst_code < MARGIN / 2.0);
 }

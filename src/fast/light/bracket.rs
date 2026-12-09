@@ -4,17 +4,25 @@
 //! target's matrix mixes).
 //!
 //! The table holds the reference's values `T_j = f(x_j)` at breakpoints
-//! `x_j`, `2^k` per octave. For `f` concave on `[x_(i-1), x_(i+2)]` and `x`
-//! in segment `[x_i, x_(i+1)]`:
+//! `x_j`, `2^k` per octave. For `f` concave on segment `[x_i, x_(i+1)]`
+//! (and a little past its ends) and `x` in it:
 //!
 //! - the chord through `T_i` and `T_(i+1)` lies below `f`;
-//! - each neighbouring chord, extended into the segment, lies above it
-//!   (secant slopes of a concave function fall).
+//! - the tangents at the segment's ends lie above it, and so do lines
+//!   through the ends with slopes past the tangents' (steeper at `x_i`,
+//!   shallower at `x_(i+1)`). A concave function's secant over `[x_i - d,
+//!   x_i]` is at least `f'(x_i)` and its secant over `[x_(i+1), x_(i+1) +
+//!   d]` at most `f'(x_(i+1))`: from the reference's values `d = w / 64`
+//!   past the ends (`w` the segment's width), these are the slopes, near
+//!   the tangents' (within `f'' d`), noisy by `2 * 64` values' noise per
+//!   width, which the gap slopes take on.
 //!
-//! The gap between the chord and the lower extension is `a t` from the
-//! left and `b (1 - t)` from the right (`t` the position in the segment),
-//! so `f(x)` lies in `[chord, chord + min(a t, b (1 - t))]`; convex
-//! functions mirror this. Widened by the reference's noise (see [`REL`]),
+//! The gap between the chord and the lines is `a t` from the left and `b
+//! (1 - t)` from the right (`t` the position in the segment), so `f(x)`
+//! lies in `[chord, chord + min(a t, b (1 - t))]`; convex functions mirror
+//! this. Near tangents halve what the neighbouring chords gave (the
+//! extended chord's slope is half a segment off the tangent's, its gap
+//! twice the tangent's). Widened by the reference's noise (see [`REL`]),
 //! the bounds hold the reference's value. Segments where the curve has a
 //! joint (a change of formula, where neither shape need hold) give no
 //! bounds: the caller computes.
@@ -148,6 +156,15 @@ impl Bracket {
             .map(|&v| f(v))
             .map(|v| if v.abs() <= cap { v } else { f64::NAN })
             .collect();
+        // The reference's values `w / 64` before each segment's start and
+        // past its end, for the slopes there.
+        let outer = |v: f64| if v.abs() <= cap { v } else { f64::NAN };
+        let before: Vec<f64> = (0..n)
+            .map(|i| outer(f(xs[i] - (xs[i + 1] - xs[i]) / 64.0)))
+            .collect();
+        let after: Vec<f64> = (0..n)
+            .map(|i| outer(f(xs[i + 1] + (xs[i + 1] - xs[i]) / 64.0)))
+            .collect();
         let sign = match c.shape {
             Shape::Concave => 1.0,
             Shape::Convex => -1.0,
@@ -159,7 +176,7 @@ impl Bracket {
                 .any(|&j| j >= lo * (1.0 - 1e-9) && j <= hi * (1.0 + 1e-9))
         };
         let mut segs: Vec<Seg> = (0..n)
-            .map(|i| segment(&xs, &t, i, sign, abs, &joint))
+            .map(|i| segment(&xs, &t, (before[i], after[i]), i, sign, abs, &joint))
             .collect();
         segs.push(Seg {
             t: t[n],
@@ -292,46 +309,46 @@ impl Bracket {
     }
 }
 
-/// Segment `i` from the breakpoints `xs` and the values `t`: its gap
-/// slopes (`sign` 1 for concave, -1 for convex) and noise allowance.
+/// Segment `i` from the breakpoints `xs`, the values `t`, and the values
+/// `w / 64` before its start and past its end (`outer`): its gap slopes
+/// (`sign` 1 for concave, -1 for convex) and noise allowance.
 fn segment(
     xs: &[f64],
     t: &[f64],
+    outer: (f64, f64),
     i: usize,
     sign: f64,
     abs: f64,
     joint: &impl Fn(f64, f64) -> bool,
 ) -> Seg {
-    let at = |j: Option<usize>| j.and_then(|j| t.get(j).copied()).filter(|v| v.is_finite());
-    let (left, here, next, right) = (
-        at(i.checked_sub(1)),
-        at(Some(i)),
-        at(Some(i + 1)),
-        at(Some(i + 2)),
-    );
+    let finite = |v: f64| Some(v).filter(|v| v.is_finite());
+    let at = |j: usize| t.get(j).copied().and_then(finite);
+    let (before, here, next, after) = (finite(outer.0), at(i), at(i + 1), finite(outer.1));
     // The values' noise; the bounds' allowance is 8 of it: 1 for the
-    // chord, up to 5 for an extension (half-width neighbours extrapolate
-    // twice as far), 1 for the reference at `x`, and rounding.
+    // chord, 1 for the reference at `x`, and rounding.
     let nu = REL
-        * [left, here, next, right]
+        * [before, here, next, after]
             .iter()
             .flatten()
             .fold(0.0_f64, |m, v| m.max(v.abs()))
         + abs;
     let width = xs[i + 1] - xs[i];
+    let d = width / 64.0;
     let (mut a, mut b, mut noise) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
     if let (Some(here), Some(next)) = (here, next)
         && !joint(xs[i], xs[i + 1])
     {
         noise = 8.0 * nu;
-        let d = next - here;
-        if let Some(left) = left.filter(|_| !joint(xs[i - 1], xs[i])) {
-            let slope = (here - left) * (width / (xs[i] - xs[i - 1]));
-            a = gap(sign * (slope - d), nu);
+        let rise = next - here;
+        // Slopes per segment width (times 64, exact); each two values'
+        // noise over `w / 64`, and the rise's two: 130 of it.
+        if let Some(before) = before.filter(|_| !joint(xs[i] - d, xs[i])) {
+            let slope = (here - before) * 64.0;
+            a = gap(sign * (slope - rise), nu);
         }
-        if let Some(right) = right.filter(|_| !joint(xs[i + 1], xs[i + 2])) {
-            let slope = (right - next) * (width / (xs[i + 2] - xs[i + 1]));
-            b = gap(sign * (d - slope), nu);
+        if let Some(after) = after.filter(|_| !joint(xs[i + 1], xs[i + 1] + d)) {
+            let slope = (after - next) * 64.0;
+            b = gap(sign * (rise - slope), nu);
         }
     }
     Seg {
@@ -342,11 +359,12 @@ fn segment(
     }
 }
 
-/// A gap slope from the table: at least 0 (within the noise), else the
-/// shape doesn't hold there and the side gives no bound.
+/// A gap slope from the table, plus the noise of the values it came from
+/// (130 of it): at least 0 within that noise (and some), else the shape
+/// doesn't hold there and the side gives no bound.
 fn gap(g: f64, nu: f64) -> f64 {
-    if g >= -16.0 * nu {
-        g.max(0.0)
+    if g >= -146.0 * nu {
+        g.max(0.0) + 130.0 * nu
     } else {
         f64::INFINITY
     }

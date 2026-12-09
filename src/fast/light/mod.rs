@@ -23,7 +23,8 @@
 //!   dequantization, chroma upsampling and matrix, called as it calls
 //!   them), then bounds of the light from a bracket table (the reference's
 //!   values at points, and between them chords: a curve convex there lies
-//!   below its chord and above its neighbours' extended chords), through
+//!   below its chord and above its tangents, whose slopes short secants
+//!   past the segment's ends bound), through
 //!   the gamut matrix (midpoint and radius) and the clipping as intervals.
 //!   Where a table has no bounds (a segment with a change of formula, near
 //!   black), the curve's own value at a point, or its values at an
@@ -45,8 +46,10 @@
 //!   per-channel codes, the [`EncodeTable`] is of the whole composite
 //!   (EETF, clipping, encoding: monotone), so the light it takes is the
 //!   gamut's, exact or as bounds. Elsewhere the EETF goes on bounds:
-//!   through PQ by bracket tables, the spline at the ends (it is monotone
-//!   where the paths take it, see `ToneBounds`).
+//!   below the knee (a PQ round trip) the light itself within a certified
+//!   relative bound per octave; above, through PQ by bracket tables, the
+//!   spline at the ends (it is monotone where the paths take it, see
+//!   `ToneBounds`).
 //! - RGB to RGB without a gamut matrix or HLG: every channel's code
 //!   depends on its code alone, so a table of the reference's codes per
 //!   code is the conversion.
@@ -69,6 +72,7 @@
 //! ICtCp and IPT-C2 mix through light themselves, YCgCo-R lifts codes.
 
 mod bracket;
+mod one;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -80,6 +84,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use bracket::{Bracket, REL, Shape};
+use one::Component;
 use tone::ToneBounds;
 
 use crate::chroma::{self, ChromaFormat, Downsample};
@@ -1231,18 +1236,19 @@ const ENCODE_K: u32 = 8;
 /// (`hdr::to_nits`, or HLG's inverse OETF to scene light) or back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Eval {
-    ToLight(Curve, Luminance, [f64; 3]),
-    ToSignal(Curve, Luminance, [f64; 3]),
+    ToLight(Curve, Component),
+    ToSignal(Curve, Component),
 }
 
 impl Eval {
-    /// The reference's value: the function it calls, so the same bits.
+    /// The reference's value: the function it calls (or its operations on
+    /// one component), so the same bits.
     fn at(&self, x: f64) -> f64 {
         match *self {
-            Self::ToLight(Curve::Hlg, ..) => Curve::Hlg.decode(x),
-            Self::ToLight(curve, lum, luma) => hdr::to_nits(curve, [x; 3], &lum, luma)[0],
-            Self::ToSignal(Curve::Hlg, ..) => Curve::Hlg.encode(x),
-            Self::ToSignal(curve, lum, luma) => hdr::from_nits(curve, [x; 3], &lum, luma)[0],
+            Self::ToLight(Curve::Hlg, _) => Curve::Hlg.decode(x),
+            Self::ToLight(_, c) => c.nits(x),
+            Self::ToSignal(Curve::Hlg, _) => Curve::Hlg.encode(x),
+            Self::ToSignal(_, c) => c.signal(x),
         }
     }
 }
@@ -1307,7 +1313,10 @@ impl Curved {
 /// convex on positive signals, 16 octaves below 4.
 fn decoder(c: &Colour, lum: &Luminance) -> Option<Curved> {
     let joints = joints(c.curve, lum.sdr_white, true);
-    let eval = Eval::ToLight(c.curve, *lum, c.primaries.luminance());
+    let eval = Eval::ToLight(
+        c.curve,
+        Component::new(c.curve, lum, c.primaries.luminance()),
+    );
     let f = move |v: f64| eval.at(v);
     let bracket = Bracket::new(&bracket::Curve {
         tol: f(1.0).abs() / 1_073_741_824.0,
@@ -1327,7 +1336,10 @@ fn decoder(c: &Colour, lum: &Luminance) -> Option<Curved> {
 /// stays within 2^-16 of black's (HLG scene light: below 16).
 fn encoder(c: &Colour, lum: &Luminance) -> Option<Curved> {
     let joints = joints(c.curve, lum.sdr_white, false);
-    let eval = Eval::ToSignal(c.curve, *lum, c.primaries.luminance());
+    let eval = Eval::ToSignal(
+        c.curve,
+        Component::new(c.curve, lum, c.primaries.luminance()),
+    );
     let (last, unit) = if c.curve == Curve::Hlg {
         (3, 1.0)
     } else {
